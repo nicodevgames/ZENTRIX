@@ -1,0 +1,418 @@
+"""ads-google: conector con Google Ads API (campañas Demand Gen con video en YouTube).
+
+Flujo de publicación:
+  1. Sube cada video a YouTube como "no listado" (Google Ads solo acepta videos alojados en YouTube).
+  2. Crea los assets (video, logo), el presupuesto y la campaña Demand Gen.
+  3. Crea el grupo de anuncios con segmentación por país, idioma y edad
+     (excluye 18-24 si la edad mínima es > 18, y siempre excluye edad desconocida).
+  4. Crea un anuncio de video responsivo por variante.
+
+La cuenta del operador debe tener la certificación de juegos de azar de Google
+para cada país. Todo se crea en PAUSA salvo `activate=true`.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import uuid
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException
+from google.ads.googleads.client import GoogleAdsClient
+from google.ads.googleads.errors import GoogleAdsException
+from google.api_core import protobuf_helpers
+from google.auth.exceptions import RefreshError
+from google.oauth2.credentials import Credentials as OAuthCredentials
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from googleapiclient.http import MediaFileUpload
+from pydantic import BaseModel
+
+log = logging.getLogger("ads-google")
+logging.basicConfig(level=logging.INFO)
+
+API_VERSION = os.getenv("GOOGLE_ADS_API_VERSION", "v26")
+MEDIA_DIR = Path(os.getenv("MEDIA_DIR", "/data")).resolve()
+VIDEO_PREFERENCE = ["16x9", "9x16", "1x1"]  # YouTube: horizontal primero, luego Shorts
+LANGUAGE_CONSTANTS = {"es": "1003", "en": "1000", "pt": "1014", "fr": "1002", "it": "1004", "de": "1001"}
+AGE_RANGES = ["AGE_RANGE_18_24", "AGE_RANGE_25_34", "AGE_RANGE_35_44", "AGE_RANGE_45_54", "AGE_RANGE_55_64", "AGE_RANGE_65_UP"]
+
+app = FastAPI(title="ZENTRIX ads-google")
+
+
+# ---------- contratos ----------
+
+
+class Credentials(BaseModel):
+    developer_token: str
+    client_id: str
+    client_secret: str
+    refresh_token: str            # con scopes adwords + youtube.upload
+    login_customer_id: str | None = None  # MCC, si aplica
+
+
+class Account(BaseModel):
+    external_id: str              # customer id, con o sin guiones
+    config: dict = {}             # business_name, logo_path, bidding, geo_target_constants
+
+
+class VideoFile(BaseModel):
+    path: str
+    thumbnail: str
+    duration_s: float = 0
+    width: int = 0
+    height: int = 0
+
+
+class PublishCreative(BaseModel):
+    creative_id: str
+    headline: str
+    primary_text: str
+    description: str = ""
+    cta: str = ""
+    videos: dict[str, VideoFile]
+
+
+class PublishCampaign(BaseModel):
+    name: str
+    countries: list[str]
+    age_min: int
+    daily_budget_cents: int
+    currency: str
+    landing_url: str
+    language: str = "es"
+    activate: bool = False
+
+
+class PublishRequest(BaseModel):
+    credentials: Credentials
+    account: Account
+    campaign: PublishCampaign
+    creatives: list[PublishCreative]
+
+
+class AdRef(BaseModel):
+    creative_id: str
+    external_ids: dict[str, str]
+
+
+class InsightsRequest(BaseModel):
+    credentials: Credentials
+    account: Account
+    ads: list[AdRef]
+    date_preset: str = "last_7d"
+
+
+class StatusRequest(BaseModel):
+    credentials: Credentials
+    account: Account
+    ads: list[AdRef]
+    status: str
+
+
+# ---------- helpers ----------
+
+
+def _client(c: Credentials) -> GoogleAdsClient:
+    cfg = {
+        "developer_token": c.developer_token,
+        "client_id": c.client_id,
+        "client_secret": c.client_secret,
+        "refresh_token": c.refresh_token,
+        "use_proto_plus": True,
+    }
+    if c.login_customer_id:
+        cfg["login_customer_id"] = c.login_customer_id.replace("-", "")
+    try:
+        return GoogleAdsClient.load_from_dict(cfg, version=API_VERSION)
+    except RefreshError as e:
+        raise HTTPException(401, f"credenciales de Google inválidas o revocadas: {e}")
+
+
+def _cid(external_id: str) -> str:
+    return external_id.replace("-", "")
+
+
+def _media(path: str) -> Path:
+    p = Path(path).resolve()
+    if not str(p).startswith(str(MEDIA_DIR)) or not p.is_file():
+        raise HTTPException(400, f"archivo fuera de MEDIA_DIR o inexistente: {path}")
+    return p
+
+
+def _ads_error(e: GoogleAdsException) -> HTTPException:
+    msgs = [f"{err.error_code}: {err.message}" for err in e.failure.errors]
+    log.error("Google Ads API request_id=%s %s", e.request_id, msgs)
+    return HTTPException(502, f"Google Ads API (request_id={e.request_id}): {'; '.join(msgs)}")
+
+
+def _upload_youtube(creds: Credentials, path: Path, title: str) -> str:
+    oauth = OAuthCredentials(
+        None, refresh_token=creds.refresh_token, client_id=creds.client_id,
+        client_secret=creds.client_secret, token_uri="https://oauth2.googleapis.com/token",
+    )
+    yt = build("youtube", "v3", credentials=oauth, cache_discovery=False)
+    body = {
+        "snippet": {"title": title[:100], "description": "", "categoryId": "22"},
+        "status": {"privacyStatus": "unlisted", "selfDeclaredMadeForKids": False},
+    }
+    media = MediaFileUpload(str(path), mimetype="video/mp4", chunksize=-1, resumable=True)
+    resp = yt.videos().insert(part="snippet,status", body=body, media_body=media).execute()
+    return resp["id"]
+
+
+def _geo_targets(client: GoogleAdsClient, customer_id: str, countries: list[str], cfg: dict) -> list[str]:
+    manual = cfg.get("geo_target_constants", {})
+    out, lookup = [], []
+    for c in countries:
+        if c in manual:
+            out.append(f"geoTargetConstants/{manual[c]}")
+        elif "-" in c:
+            raise HTTPException(400, f"falta config.geo_target_constants['{c}'] (ID de geo target de Google) para {c}")
+        else:
+            lookup.append(c)
+    if lookup:
+        ga = client.get_service("GoogleAdsService")
+        codes = ",".join(f"'{c}'" for c in lookup if c.isalpha() and len(c) == 2)
+        query = (
+            "SELECT geo_target_constant.resource_name, geo_target_constant.country_code "
+            "FROM geo_target_constant "
+            f"WHERE geo_target_constant.country_code IN ({codes}) "
+            "AND geo_target_constant.target_type = 'Country' AND geo_target_constant.status = 'ENABLED'"
+        )
+        found = {}
+        for row in ga.search(customer_id=customer_id, query=query):
+            found[row.geo_target_constant.country_code] = row.geo_target_constant.resource_name
+        missing = [c for c in lookup if c not in found]
+        if missing:
+            raise HTTPException(400, f"países no reconocidos por Google Ads: {missing}")
+        out += [found[c] for c in lookup]
+    return out
+
+
+def _text(client: GoogleAdsClient, text: str, limit: int):
+    a = client.get_type("AdTextAsset")
+    a.text = text[:limit]
+    return a
+
+
+# ---------- endpoints ----------
+
+
+@app.get("/healthz")
+def healthz():
+    return "ok"
+
+
+@app.post("/v1/publish")
+def publish(req: PublishRequest):
+    cfg = req.account.config
+    business_name = cfg.get("business_name")
+    logo_path = cfg.get("logo_path")
+    if not business_name or not logo_path:
+        raise HTTPException(400, "config.business_name y config.logo_path (logo cuadrado en MEDIA_DIR) son obligatorios para Demand Gen")
+
+    client = _client(req.credentials)
+    cid = _cid(req.account.external_id)
+    enums = client.enums
+    status = enums.CampaignStatusEnum.ENABLED if req.campaign.activate else enums.CampaignStatusEnum.PAUSED
+    suffix = uuid.uuid4().hex[:6]
+    warnings: list[str] = []
+
+    try:
+        # Assets comunes: logo.
+        asset_svc = client.get_service("AssetService")
+        op = client.get_type("AssetOperation")
+        op.create.name = f"{req.campaign.name} logo {suffix}"
+        op.create.type_ = enums.AssetTypeEnum.IMAGE
+        op.create.image_asset.data = _media(logo_path).read_bytes()
+        logo_rn = asset_svc.mutate_assets(customer_id=cid, operations=[op]).results[0].resource_name
+
+        # Presupuesto diario (micros = centavos × 10.000).
+        budget_op = client.get_type("CampaignBudgetOperation")
+        b = budget_op.create
+        b.name = f"{req.campaign.name} budget {suffix}"
+        b.amount_micros = req.campaign.daily_budget_cents * 10_000
+        b.delivery_method = enums.BudgetDeliveryMethodEnum.STANDARD
+        b.explicitly_shared = False
+        budget_rn = client.get_service("CampaignBudgetService").mutate_campaign_budgets(
+            customer_id=cid, operations=[budget_op]).results[0].resource_name
+
+        # Campaña Demand Gen.
+        camp_op = client.get_type("CampaignOperation")
+        c = camp_op.create
+        c.name = f"{req.campaign.name} {suffix}"
+        c.advertising_channel_type = enums.AdvertisingChannelTypeEnum.DEMAND_GEN
+        c.status = status
+        c.campaign_budget = budget_rn
+        c.contains_eu_political_advertising = enums.EuPoliticalAdvertisingStatusEnum.DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING
+        if cfg.get("bidding") == "maximize_conversions":
+            client.copy_from(c.maximize_conversions, client.get_type("MaximizeConversions"))
+        else:
+            client.copy_from(c.target_spend, client.get_type("TargetSpend"))  # = Maximizar clics
+        camp_rn = client.get_service("CampaignService").mutate_campaigns(
+            customer_id=cid, operations=[camp_op]).results[0].resource_name
+
+        # Grupo de anuncios.
+        ag_op = client.get_type("AdGroupOperation")
+        ag = ag_op.create
+        ag.name = f"{'/'.join(req.campaign.countries)} {req.campaign.age_min}+"
+        ag.campaign = camp_rn
+        ag.status = enums.AdGroupStatusEnum.ENABLED if req.campaign.activate else enums.AdGroupStatusEnum.PAUSED
+        ag_rn = client.get_service("AdGroupService").mutate_ad_groups(
+            customer_id=cid, operations=[ag_op]).results[0].resource_name
+
+        # Segmentación: países, idioma y exclusiones de edad.
+        crit_ops = []
+        for geo in _geo_targets(client, cid, req.campaign.countries, cfg):
+            o = client.get_type("AdGroupCriterionOperation")
+            o.create.ad_group = ag_rn
+            o.create.location.geo_target_constant = geo
+            crit_ops.append(o)
+        lang = LANGUAGE_CONSTANTS.get(req.campaign.language)
+        if lang:
+            o = client.get_type("AdGroupCriterionOperation")
+            o.create.ad_group = ag_rn
+            o.create.language.language_constant = f"languageConstants/{lang}"
+            crit_ops.append(o)
+        else:
+            warnings.append(f"idioma {req.campaign.language} sin mapeo; sin segmentación por idioma")
+        excluded = ["AGE_RANGE_UNDETERMINED"]
+        if req.campaign.age_min > 18:
+            # Los rangos de Google empiezan en 18-24: para 19+/21+ se excluye el rango completo.
+            excluded.append("AGE_RANGE_18_24")
+        if req.campaign.age_min > 24:
+            excluded += [r for r in AGE_RANGES[1:] if int(r.split("_")[2]) < req.campaign.age_min]
+        for r in excluded:
+            o = client.get_type("AdGroupCriterionOperation")
+            o.create.ad_group = ag_rn
+            o.create.negative = True
+            o.create.age_range.type_ = getattr(enums.AgeRangeTypeEnum, r)
+            crit_ops.append(o)
+        client.get_service("AdGroupCriterionService").mutate_ad_group_criteria(customer_id=cid, operations=crit_ops)
+
+        # Un anuncio de video responsivo por variante.
+        ads = []
+        ad_svc = client.get_service("AdGroupAdService")
+        for cr in req.creatives:
+            fmt = next((f for f in VIDEO_PREFERENCE if f in cr.videos), None)
+            if not fmt:
+                warnings.append(f"{cr.creative_id}: sin video")
+                continue
+            yt_id = _upload_youtube(req.credentials, _media(cr.videos[fmt].path), f"{req.campaign.name} {cr.headline}")
+
+            vop = client.get_type("AssetOperation")
+            vop.create.name = f"{req.campaign.name} {cr.creative_id[:8]} {suffix}"
+            vop.create.type_ = enums.AssetTypeEnum.YOUTUBE_VIDEO
+            vop.create.youtube_video_asset.youtube_video_id = yt_id
+            video_rn = asset_svc.mutate_assets(customer_id=cid, operations=[vop]).results[0].resource_name
+
+            aop = client.get_type("AdGroupAdOperation")
+            aga = aop.create
+            aga.ad_group = ag_rn
+            aga.status = enums.AdGroupAdStatusEnum.ENABLED if req.campaign.activate else enums.AdGroupAdStatusEnum.PAUSED
+            ad = aga.ad
+            ad.name = f"{req.campaign.name} · {cr.creative_id[:8]}"
+            ad.final_urls.append(req.campaign.landing_url)
+            info = ad.demand_gen_video_responsive_ad
+            info.headlines.append(_text(client, cr.headline, 40))
+            info.long_headlines.append(_text(client, cr.primary_text, 90))
+            info.descriptions.append(_text(client, cr.description or cr.primary_text, 90))
+            info.business_name.text = business_name[:25]
+            v = client.get_type("AdVideoAsset")
+            v.asset = video_rn
+            info.videos.append(v)
+            lg = client.get_type("AdImageAsset")
+            lg.asset = logo_rn
+            info.logo_images.append(lg)
+            ad_rn = ad_svc.mutate_ad_group_ads(customer_id=cid, operations=[aop]).results[0].resource_name
+            ads.append({
+                "creative_id": cr.creative_id,
+                "external_ids": {"ad_group_ad": ad_rn, "ad_group": ag_rn, "campaign": camp_rn, "youtube_video_id": yt_id},
+                "status": "ACTIVE" if req.campaign.activate else "PAUSED",
+            })
+    except GoogleAdsException as e:
+        raise _ads_error(e)
+    except HttpError as e:
+        raise HTTPException(502, f"YouTube upload: {e}")
+
+    return {"campaign_external_ids": {"campaign": camp_rn, "ad_group": ag_rn, "budget": budget_rn}, "ads": ads, "warnings": warnings}
+
+
+DATE_RANGES = {"last_7d": "LAST_7_DAYS", "last_14d": "LAST_14_DAYS", "last_30d": "LAST_30_DAYS", "today": "TODAY", "yesterday": "YESTERDAY"}
+
+
+@app.post("/v1/insights")
+def insights(req: InsightsRequest):
+    client = _client(req.credentials)
+    cid = _cid(req.account.external_id)
+    by_rn = {r.external_ids["ad_group_ad"]: r.creative_id for r in req.ads if r.external_ids.get("ad_group_ad")}
+    if not by_rn:
+        return {"metrics": {}}
+    rns = ",".join(f"'{rn}'" for rn in by_rn)
+    query = (
+        "SELECT ad_group_ad.resource_name, metrics.impressions, metrics.clicks, metrics.cost_micros, "
+        "metrics.conversions, metrics.video_trueview_views FROM ad_group_ad "
+        f"WHERE ad_group_ad.resource_name IN ({rns}) "
+        f"AND segments.date DURING {DATE_RANGES.get(req.date_preset, 'LAST_7_DAYS')}"
+    )
+    out: dict[str, dict] = {}
+    try:
+        for row in client.get_service("GoogleAdsService").search(customer_id=cid, query=query):
+            creative = by_rn.get(row.ad_group_ad.resource_name)
+            m = out.setdefault(creative, {"impressions": 0, "clicks": 0, "spend_micros": 0, "conversions": 0.0, "video_views": 0})
+            m["impressions"] += row.metrics.impressions
+            m["clicks"] += row.metrics.clicks
+            m["spend_micros"] += row.metrics.cost_micros
+            m["conversions"] += row.metrics.conversions
+            m["video_views"] += row.metrics.video_trueview_views
+    except GoogleAdsException as e:
+        raise _ads_error(e)
+    return {"metrics": out}
+
+
+@app.post("/v1/status")
+def set_status(req: StatusRequest):
+    if req.status not in ("ACTIVE", "PAUSED"):
+        raise HTTPException(400, "status debe ser ACTIVE o PAUSED")
+    client = _client(req.credentials)
+    cid = _cid(req.account.external_id)
+    enums = client.enums
+    try:
+        if req.status == "ACTIVE":
+            camps = {r.external_ids.get("campaign") for r in req.ads} - {None}
+            ops = []
+            for rn in camps:
+                o = client.get_type("CampaignOperation")
+                o.update.resource_name = rn
+                o.update.status = enums.CampaignStatusEnum.ENABLED
+                client.copy_from(o.update_mask, protobuf_helpers.field_mask(None, o.update._pb))
+                ops.append(o)
+            if ops:
+                client.get_service("CampaignService").mutate_campaigns(customer_id=cid, operations=ops)
+            ops = []
+            for rn in {r.external_ids.get("ad_group") for r in req.ads} - {None}:
+                o = client.get_type("AdGroupOperation")
+                o.update.resource_name = rn
+                o.update.status = enums.AdGroupStatusEnum.ENABLED
+                client.copy_from(o.update_mask, protobuf_helpers.field_mask(None, o.update._pb))
+                ops.append(o)
+            if ops:
+                client.get_service("AdGroupService").mutate_ad_groups(customer_id=cid, operations=ops)
+        ops = []
+        target = enums.AdGroupAdStatusEnum.ENABLED if req.status == "ACTIVE" else enums.AdGroupAdStatusEnum.PAUSED
+        for r in req.ads:
+            rn = r.external_ids.get("ad_group_ad")
+            if not rn:
+                continue
+            o = client.get_type("AdGroupAdOperation")
+            o.update.resource_name = rn
+            o.update.status = target
+            client.copy_from(o.update_mask, protobuf_helpers.field_mask(None, o.update._pb))
+            ops.append(o)
+        if ops:
+            client.get_service("AdGroupAdService").mutate_ad_group_ads(customer_id=cid, operations=ops)
+    except GoogleAdsException as e:
+        raise _ads_error(e)
+    return {"status": req.status}

@@ -1,0 +1,371 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+//go:embed migrations/*.sql
+var migrationsFS embed.FS
+
+type Store struct{ db *pgxpool.Pool }
+
+var ErrNotFound = errors.New("no encontrado")
+
+func OpenStore(ctx context.Context, url string) (*Store, error) {
+	db, err := pgxpool.New(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	for i := 0; ; i++ {
+		if err = db.Ping(ctx); err == nil {
+			break
+		}
+		if i == 30 {
+			return nil, fmt.Errorf("postgres no responde: %w", err)
+		}
+		time.Sleep(time.Second)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Migrate(ctx context.Context) error {
+	entries, err := migrationsFS.ReadDir("migrations")
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	if _, err := s.db.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+		return err
+	}
+	for _, n := range names {
+		var done bool
+		if err := s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE name=$1)`, n).Scan(&done); err != nil {
+			return err
+		}
+		if done {
+			continue
+		}
+		sql, _ := migrationsFS.ReadFile("migrations/" + n)
+		tx, err := s.db.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, string(sql)); err != nil {
+			tx.Rollback(ctx)
+			return fmt.Errorf("migración %s: %w", n, err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations(name) VALUES ($1)`, n); err != nil {
+			tx.Rollback(ctx)
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ---------- modelos ----------
+
+type Tenant struct {
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Brand     json.RawMessage `json:"brand"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+type License struct {
+	ID            string     `json:"id"`
+	TenantID      string     `json:"tenant_id"`
+	Jurisdiction  string     `json:"jurisdiction"`
+	Regulator     string     `json:"regulator"`
+	LicenseNumber string     `json:"license_number"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+}
+
+type AdAccount struct {
+	ID                 string          `json:"id"`
+	TenantID           string          `json:"tenant_id"`
+	Platform           string          `json:"platform"`
+	ExternalID         string          `json:"external_id"`
+	Config             json.RawMessage `json:"config"`
+	CredentialsEnc     []byte          `json:"-"`
+	CertifiedCountries []string        `json:"certified_countries"`
+}
+
+type Campaign struct {
+	ID                string          `json:"id"`
+	TenantID          string          `json:"tenant_id"`
+	Name              string          `json:"name"`
+	Brief             json.RawMessage `json:"brief"`
+	Countries         []string        `json:"countries"`
+	Platforms         []string        `json:"platforms"`
+	Language          string          `json:"language"`
+	LandingURL        string          `json:"landing_url"`
+	DailyBudgetCents  int64           `json:"daily_budget_cents"`
+	Currency          string          `json:"currency"`
+	Variants          int             `json:"variants"`
+	AgeMin            int             `json:"age_min"`
+	AutoPublish       bool            `json:"auto_publish"`
+	ActivateOnPublish bool            `json:"activate_on_publish"`
+	Status            string          `json:"status"`
+	Error             string          `json:"error"`
+	CreatedAt         time.Time       `json:"created_at"`
+	UpdatedAt         time.Time       `json:"updated_at"`
+}
+
+type Creative struct {
+	ID         string          `json:"id"`
+	CampaignID string          `json:"campaign_id"`
+	Variant    int             `json:"variant"`
+	Script     json.RawMessage `json:"script"`
+	Compliance json.RawMessage `json:"compliance"`
+	Videos     json.RawMessage `json:"videos"`
+	Approved   bool            `json:"approved"`
+}
+
+type Publication struct {
+	ID          string          `json:"id"`
+	CampaignID  string          `json:"campaign_id"`
+	CreativeID  *string         `json:"creative_id"`
+	Platform    string          `json:"platform"`
+	ExternalIDs json.RawMessage `json:"external_ids"`
+	Status      string          `json:"status"`
+	Metrics     json.RawMessage `json:"metrics"`
+	UpdatedAt   time.Time       `json:"updated_at"`
+}
+
+// ---------- tenants ----------
+
+func (s *Store) CreateTenant(ctx context.Context, name string, brand json.RawMessage) (*Tenant, error) {
+	if len(brand) == 0 {
+		brand = json.RawMessage(`{}`)
+	}
+	t := &Tenant{Name: name, Brand: brand}
+	err := s.db.QueryRow(ctx, `INSERT INTO tenants(name, brand) VALUES ($1,$2) RETURNING id, created_at`, name, brand).Scan(&t.ID, &t.CreatedAt)
+	return t, err
+}
+
+func (s *Store) GetTenant(ctx context.Context, id string) (*Tenant, error) {
+	t := &Tenant{}
+	err := s.db.QueryRow(ctx, `SELECT id, name, brand, created_at FROM tenants WHERE id=$1`, id).Scan(&t.ID, &t.Name, &t.Brand, &t.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return t, err
+}
+
+func (s *Store) AddLicense(ctx context.Context, l *License) error {
+	return s.db.QueryRow(ctx, `INSERT INTO licenses(tenant_id, jurisdiction, regulator, license_number, expires_at) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
+		l.TenantID, l.Jurisdiction, l.Regulator, l.LicenseNumber, l.ExpiresAt).Scan(&l.ID)
+}
+
+func (s *Store) Licenses(ctx context.Context, tenantID string) ([]License, error) {
+	rows, err := s.db.Query(ctx, `SELECT id, tenant_id, jurisdiction, regulator, license_number, expires_at FROM licenses WHERE tenant_id=$1`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (License, error) {
+		var l License
+		err := r.Scan(&l.ID, &l.TenantID, &l.Jurisdiction, &l.Regulator, &l.LicenseNumber, &l.ExpiresAt)
+		return l, err
+	})
+}
+
+func (s *Store) UpsertAdAccount(ctx context.Context, a *AdAccount) error {
+	if len(a.Config) == 0 {
+		a.Config = json.RawMessage(`{}`)
+	}
+	return s.db.QueryRow(ctx, `
+		INSERT INTO ad_accounts(tenant_id, platform, external_id, config, credentials_enc, certified_countries)
+		VALUES ($1,$2,$3,$4,$5,$6)
+		ON CONFLICT (tenant_id, platform) DO UPDATE SET external_id=EXCLUDED.external_id, config=EXCLUDED.config,
+			credentials_enc=EXCLUDED.credentials_enc, certified_countries=EXCLUDED.certified_countries
+		RETURNING id`,
+		a.TenantID, a.Platform, a.ExternalID, a.Config, a.CredentialsEnc, a.CertifiedCountries).Scan(&a.ID)
+}
+
+func (s *Store) AdAccounts(ctx context.Context, tenantID string) ([]AdAccount, error) {
+	rows, err := s.db.Query(ctx, `SELECT id, tenant_id, platform, external_id, config, credentials_enc, certified_countries FROM ad_accounts WHERE tenant_id=$1`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (AdAccount, error) {
+		var a AdAccount
+		err := r.Scan(&a.ID, &a.TenantID, &a.Platform, &a.ExternalID, &a.Config, &a.CredentialsEnc, &a.CertifiedCountries)
+		return a, err
+	})
+}
+
+// ---------- campañas ----------
+
+const campaignCols = `id, tenant_id, name, brief, countries, platforms, language, landing_url, daily_budget_cents, currency,
+	variants, age_min, auto_publish, activate_on_publish, status, error, created_at, updated_at`
+
+func scanCampaign(r pgx.Row) (*Campaign, error) {
+	c := &Campaign{}
+	err := r.Scan(&c.ID, &c.TenantID, &c.Name, &c.Brief, &c.Countries, &c.Platforms, &c.Language, &c.LandingURL,
+		&c.DailyBudgetCents, &c.Currency, &c.Variants, &c.AgeMin, &c.AutoPublish, &c.ActivateOnPublish, &c.Status, &c.Error, &c.CreatedAt, &c.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return c, err
+}
+
+func (s *Store) CreateCampaign(ctx context.Context, c *Campaign) error {
+	return s.db.QueryRow(ctx, `
+		INSERT INTO campaigns(tenant_id, name, brief, countries, platforms, language, landing_url, daily_budget_cents, currency,
+			variants, age_min, auto_publish, activate_on_publish)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		RETURNING id, status, created_at, updated_at`,
+		c.TenantID, c.Name, c.Brief, c.Countries, c.Platforms, c.Language, c.LandingURL, c.DailyBudgetCents, c.Currency,
+		c.Variants, c.AgeMin, c.AutoPublish, c.ActivateOnPublish).Scan(&c.ID, &c.Status, &c.CreatedAt, &c.UpdatedAt)
+}
+
+func (s *Store) GetCampaign(ctx context.Context, id string) (*Campaign, error) {
+	return scanCampaign(s.db.QueryRow(ctx, `SELECT `+campaignCols+` FROM campaigns WHERE id=$1`, id))
+}
+
+func (s *Store) ListCampaigns(ctx context.Context, tenantID string) ([]*Campaign, error) {
+	rows, err := s.db.Query(ctx, `SELECT `+campaignCols+` FROM campaigns WHERE tenant_id=$1 ORDER BY created_at DESC LIMIT 200`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Campaign
+	for rows.Next() {
+		c, err := scanCampaign(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ClaimCampaign toma de forma atómica una campaña en estado `from` y la pasa a `to`.
+// Varias réplicas del orquestador pueden correr a la vez sin pisarse.
+func (s *Store) ClaimCampaign(ctx context.Context, from, to string) (*Campaign, error) {
+	return scanCampaign(s.db.QueryRow(ctx, `
+		UPDATE campaigns SET status=$2, updated_at=now()
+		WHERE id = (SELECT id FROM campaigns WHERE status=$1 ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
+		RETURNING `+campaignCols, from, to))
+}
+
+func (s *Store) SetCampaignStatus(ctx context.Context, id, status, errMsg string) error {
+	_, err := s.db.Exec(ctx, `UPDATE campaigns SET status=$2, error=$3, updated_at=now() WHERE id=$1`, id, status, errMsg)
+	return err
+}
+
+// TransitionCampaign cambia el estado solo si está en `from` (evita carreras con el worker).
+func (s *Store) TransitionCampaign(ctx context.Context, id, from, to string) (bool, error) {
+	tag, err := s.db.Exec(ctx, `UPDATE campaigns SET status=$3, updated_at=now() WHERE id=$1 AND status=$2`, id, from, to)
+	return tag.RowsAffected() == 1, err
+}
+
+func (s *Store) CampaignsByStatus(ctx context.Context, status string) ([]*Campaign, error) {
+	rows, err := s.db.Query(ctx, `SELECT `+campaignCols+` FROM campaigns WHERE status=$1`, status)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Campaign
+	for rows.Next() {
+		c, err := scanCampaign(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ---------- creativos y publicaciones ----------
+
+func (s *Store) UpsertCreative(ctx context.Context, cr *Creative) error {
+	if len(cr.Compliance) == 0 {
+		cr.Compliance = json.RawMessage(`{}`)
+	}
+	if len(cr.Videos) == 0 {
+		cr.Videos = json.RawMessage(`{}`)
+	}
+	return s.db.QueryRow(ctx, `
+		INSERT INTO creatives(campaign_id, variant, script, compliance, videos, approved) VALUES ($1,$2,$3,$4,$5,$6)
+		ON CONFLICT (campaign_id, variant) DO UPDATE SET script=EXCLUDED.script, compliance=EXCLUDED.compliance,
+			videos=EXCLUDED.videos, approved=EXCLUDED.approved
+		RETURNING id`, cr.CampaignID, cr.Variant, cr.Script, cr.Compliance, cr.Videos, cr.Approved).Scan(&cr.ID)
+}
+
+func (s *Store) Creatives(ctx context.Context, campaignID string) ([]Creative, error) {
+	rows, err := s.db.Query(ctx, `SELECT id, campaign_id, variant, script, compliance, videos, approved FROM creatives WHERE campaign_id=$1 ORDER BY variant`, campaignID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Creative, error) {
+		var c Creative
+		err := r.Scan(&c.ID, &c.CampaignID, &c.Variant, &c.Script, &c.Compliance, &c.Videos, &c.Approved)
+		return c, err
+	})
+}
+
+func (s *Store) AddPublication(ctx context.Context, p *Publication) error {
+	return s.db.QueryRow(ctx, `INSERT INTO publications(campaign_id, creative_id, platform, external_ids, status) VALUES ($1,$2,$3,$4,$5) RETURNING id, updated_at`,
+		p.CampaignID, p.CreativeID, p.Platform, p.ExternalIDs, p.Status).Scan(&p.ID, &p.UpdatedAt)
+}
+
+func (s *Store) Publications(ctx context.Context, campaignID string) ([]Publication, error) {
+	rows, err := s.db.Query(ctx, `SELECT id, campaign_id, creative_id, platform, external_ids, status, metrics, updated_at FROM publications WHERE campaign_id=$1 ORDER BY platform, creative_id`, campaignID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Publication, error) {
+		var p Publication
+		err := r.Scan(&p.ID, &p.CampaignID, &p.CreativeID, &p.Platform, &p.ExternalIDs, &p.Status, &p.Metrics, &p.UpdatedAt)
+		return p, err
+	})
+}
+
+func (s *Store) UpdatePublication(ctx context.Context, id, status string, metrics json.RawMessage) error {
+	if metrics == nil {
+		_, err := s.db.Exec(ctx, `UPDATE publications SET status=$2, updated_at=now() WHERE id=$1`, id, status)
+		return err
+	}
+	_, err := s.db.Exec(ctx, `UPDATE publications SET status=$2, metrics=$3, updated_at=now() WHERE id=$1`, id, status, metrics)
+	return err
+}
+
+func (s *Store) LogEvent(ctx context.Context, campaignID, kind string, data any) {
+	b, _ := json.Marshal(data)
+	s.db.Exec(ctx, `INSERT INTO events(campaign_id, kind, data) VALUES ($1,$2,$3)`, campaignID, kind, b)
+}
+
+type Event struct {
+	Kind      string          `json:"kind"`
+	Data      json.RawMessage `json:"data"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+func (s *Store) Events(ctx context.Context, campaignID string) ([]Event, error) {
+	rows, err := s.db.Query(ctx, `SELECT kind, data, created_at FROM events WHERE campaign_id=$1 ORDER BY id`, campaignID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Event, error) {
+		var e Event
+		err := r.Scan(&e.Kind, &e.Data, &e.CreatedAt)
+		return e, err
+	})
+}

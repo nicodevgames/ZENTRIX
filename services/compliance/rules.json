@@ -1,0 +1,25 @@
+{
+  "version": "2026-11-30",
+  "_comment": "Catálogo base. NO es asesoría legal: cada operador debe verificar la regulación vigente de su jurisdicción y ajustar estos valores (se pueden sobrescribir con RULES_FILE).",
+  "default_min_age": 18,
+  "jurisdictions": {
+    "MX": { "name": "México", "min_age": 18, "regulator": "SEGOB", "required_disclaimers": ["juega con responsabilidad", "juego responsable"], "notes": "verificar lineamientos SEGOB vigentes" },
+    "CO": { "name": "Colombia", "min_age": 18, "regulator": "Coljuegos", "required_disclaimers": ["juega legal", "juego responsable", "juega con responsabilidad"], "notes": "" },
+    "PE": { "name": "Perú", "min_age": 18, "regulator": "MINCETUR", "required_disclaimers": ["juego responsable", "juega con responsabilidad"], "notes": "" },
+    "AR": { "name": "Argentina (nacional)", "min_age": 18, "regulator": "Lotería provincial", "required_disclaimers": ["juego responsable", "juega con responsabilidad"], "notes": "la licencia es provincial; registrar jurisdicción AR-<provincia> si aplica" },
+    "BR": { "name": "Brasil", "min_age": 18, "regulator": "SPA/MF", "required_disclaimers": ["jogue com responsabilidade", "jogo responsavel"], "notes": "" },
+    "ES": { "name": "España", "min_age": 18, "regulator": "DGOJ", "required_disclaimers": ["juega con responsabilidad", "jugarbien.es", "juego seguro"], "notes": "restricciones horarias y de formato estrictas; verificar RD 958/2020" },
+    "GB": { "name": "Reino Unido", "min_age": 18, "regulator": "UKGC", "required_disclaimers": ["begambleaware", "take time to think", "gamble responsibly"], "notes": "" },
+    "CA-ON": { "name": "Ontario", "min_age": 19, "regulator": "AGCO / iGaming Ontario", "required_disclaimers": ["connexontario", "play responsibly", "gamble responsibly"], "notes": "" },
+    "US-NJ": { "name": "New Jersey", "min_age": 21, "regulator": "NJ DGE", "required_disclaimers": ["1-800-gambler", "gamble responsibly"], "notes": "" }
+  },
+  "banned_patterns": [
+    { "code": "GUARANTEED_WIN", "message": "no se puede prometer ganancias seguras o garantizadas", "pattern": "(ganancia|ganar|premio|victoria)s?\\s+(segur|garantizad)|gana(s|ras)?\\s+(seguro|siempre)|garantizad[oa]s?|guaranteed|sure\\s+win|always\\s+win|ganho\\s+garantido|garantid[oa]" },
+    { "code": "RISK_FREE", "message": "no se puede presentar el juego como libre de riesgo", "pattern": "sin\\s+riesgo|risk[\\s-]?free|no\\s+risk|sem\\s+risco|cero\\s+riesgo" },
+    { "code": "EASY_MONEY", "message": "no se puede presentar el juego como forma de ganar dinero fácil o salir de problemas económicos", "pattern": "dinero\\s+facil|easy\\s+money|dinheiro\\s+facil|hazte\\s+rico|get\\s+rich|fique\\s+rico|vuelvete\\s+rico|paga\\s+tus\\s+deudas|sal\\s+de\\s+(tus\\s+)?deudas|pay\\s+(off\\s+)?your\\s+debts|ingreso\\s+extra|renta\\s+extra|renda\\s+extra|alternativa\\s+al\\s+trabajo|deja\\s+tu\\s+trabajo|quit\\s+your\\s+job" },
+    { "code": "CHASE_LOSSES", "message": "no se puede incentivar a recuperar pérdidas", "pattern": "recupera(r)?\\s+(lo\\s+)?(perdido|tus\\s+perdidas)|chase\\s+(your\\s+)?loss|win\\s+(it\\s+)?back|recupere\\s+(suas\\s+)?perdas" },
+    { "code": "MINORS_APPEAL", "message": "no se puede apelar ni mostrar a menores de edad", "pattern": "\\b(ninos?|ninas?|kids?|children|crianc|menores|adolescentes?|teens?|teenagers?|escuela|colegio|school|estudiantes?)\\b" },
+    { "code": "SOCIAL_SUCCESS", "message": "no se puede asociar el juego con éxito social, sexual o profesional", "pattern": "exito\\s+(social|con\\s+las|personal)|conquista(r)?\\s+(chicas|mujeres)|mas\\s+atractiv|popular(idad)?\\s+con|success\\s+with\\s+(women|girls)" },
+    { "code": "PRESSURE_URGENCY", "message": "no se permite presión excesiva o urgencia engañosa", "pattern": "no\\s+pienses|sin\\s+pensar(lo)?|don'?t\\s+think|ultima\\s+oportunidad\\s+de\\s+tu\\s+vida|now\\s+or\\s+never|ahora\\s+o\\s+nunca" }
+  ]
+}

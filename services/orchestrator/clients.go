@@ -1,0 +1,237 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+)
+
+// Services agrupa las URLs de los microservicios.
+type Services struct {
+	Compliance    string
+	CreativeAI    string
+	VideoRenderer string
+	Ads           map[string]string // plataforma -> URL del conector
+	http          *http.Client
+}
+
+func (s *Services) post(ctx context.Context, url string, timeout time.Duration, in, out any) error {
+	body, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("%s -> HTTP %d: %s", url, resp.StatusCode, truncate(string(raw), 600))
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(raw, out)
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
+// ---------- contratos ----------
+
+type Scene struct {
+	Text      string  `json:"text"`
+	Visual    string  `json:"visual"`
+	DurationS float64 `json:"duration_s"`
+}
+
+// Script es lo que genera creative-ai por cada variante.
+type Script struct {
+	Angle       string   `json:"angle"`
+	Headline    string   `json:"headline"`
+	PrimaryText string   `json:"primary_text"`
+	Description string   `json:"description"`
+	Voiceover   string   `json:"voiceover"`
+	CTA         string   `json:"cta"`
+	Disclaimer  string   `json:"disclaimer"`
+	Scenes      []Scene  `json:"scenes"`
+	Hashtags    []string `json:"hashtags"`
+}
+
+type ScriptsRequest struct {
+	Brand               json.RawMessage     `json:"brand"`
+	Brief               json.RawMessage     `json:"brief"`
+	Language            string              `json:"language"`
+	Countries           []string            `json:"countries"`
+	Variants            int                 `json:"variants"`
+	AgeMin              int                 `json:"age_min"`
+	RequiredDisclaimers map[string][]string `json:"required_disclaimers"`
+	LandingURL          string              `json:"landing_url"`
+}
+
+type ScriptsResponse struct {
+	Variants []Script `json:"variants"`
+}
+
+type ReviseRequest struct {
+	Script              Script              `json:"script"`
+	Violations          []Violation         `json:"violations"`
+	Language            string              `json:"language"`
+	AgeMin              int                 `json:"age_min"`
+	RequiredDisclaimers map[string][]string `json:"required_disclaimers"`
+}
+
+type ComplianceTenant struct {
+	Licenses               []ComplianceLicense `json:"licenses"`
+	PlatformCertifications map[string][]string `json:"platform_certifications"`
+}
+
+type ComplianceLicense struct {
+	Jurisdiction string     `json:"jurisdiction"`
+	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
+}
+
+type ComplianceCreative struct {
+	Headline    string   `json:"headline"`
+	PrimaryText string   `json:"primary_text"`
+	Voiceover   string   `json:"voiceover"`
+	Scenes      []string `json:"scenes"`
+	CTA         string   `json:"cta"`
+	Disclaimer  string   `json:"disclaimer"`
+}
+
+type ComplianceRequest struct {
+	Tenant    ComplianceTenant    `json:"tenant"`
+	Countries []string            `json:"countries"`
+	Platforms []string            `json:"platforms"`
+	Creative  *ComplianceCreative `json:"creative,omitempty"`
+	AgeMin    int                 `json:"age_min"`
+}
+
+type Violation struct {
+	Code     string `json:"code"`
+	Severity string `json:"severity"`
+	Field    string `json:"field,omitempty"`
+	Message  string `json:"message"`
+}
+
+type ComplianceResponse struct {
+	Approved            bool                `json:"approved"`
+	Violations          []Violation         `json:"violations"`
+	RequiredAgeMin      int                 `json:"required_age_min"`
+	RequiredDisclaimers map[string][]string `json:"required_disclaimers"`
+	RulesVersion        string              `json:"rules_version"`
+}
+
+type RenderRequest struct {
+	JobID      string          `json:"job_id"`
+	Script     Script          `json:"script"`
+	Brand      json.RawMessage `json:"brand"`
+	Formats    []string        `json:"formats"`
+	AgeBadge   string          `json:"age_badge"`
+	Disclaimer string          `json:"disclaimer"`
+	Language   string          `json:"language"`
+}
+
+type VideoFile struct {
+	Path      string  `json:"path"`
+	Thumbnail string  `json:"thumbnail"`
+	DurationS float64 `json:"duration_s"`
+	Width     int     `json:"width"`
+	Height    int     `json:"height"`
+}
+
+type RenderResponse struct {
+	Videos map[string]VideoFile `json:"videos"`
+}
+
+type PublishCreative struct {
+	CreativeID  string               `json:"creative_id"`
+	Headline    string               `json:"headline"`
+	PrimaryText string               `json:"primary_text"`
+	Description string               `json:"description"`
+	CTA         string               `json:"cta"`
+	Videos      map[string]VideoFile `json:"videos"`
+}
+
+type PublishCampaign struct {
+	Name             string   `json:"name"`
+	Countries        []string `json:"countries"`
+	AgeMin           int      `json:"age_min"`
+	DailyBudgetCents int64    `json:"daily_budget_cents"`
+	Currency         string   `json:"currency"`
+	LandingURL       string   `json:"landing_url"`
+	Language         string   `json:"language"`
+	Activate         bool     `json:"activate"`
+}
+
+type AccountRef struct {
+	ExternalID string          `json:"external_id"`
+	Config     json.RawMessage `json:"config"`
+}
+
+type PublishRequest struct {
+	Credentials json.RawMessage   `json:"credentials"`
+	Account     AccountRef        `json:"account"`
+	Campaign    PublishCampaign   `json:"campaign"`
+	Creatives   []PublishCreative `json:"creatives"`
+}
+
+type PublishedAd struct {
+	CreativeID  string            `json:"creative_id"`
+	ExternalIDs map[string]string `json:"external_ids"`
+	Status      string            `json:"status"`
+}
+
+type PublishResponse struct {
+	CampaignExternalIDs map[string]string `json:"campaign_external_ids"`
+	Ads                 []PublishedAd     `json:"ads"`
+	Warnings            []string          `json:"warnings"`
+}
+
+type AdRef struct {
+	CreativeID  string            `json:"creative_id"`
+	ExternalIDs map[string]string `json:"external_ids"`
+}
+
+type InsightsRequest struct {
+	Credentials json.RawMessage `json:"credentials"`
+	Account     AccountRef      `json:"account"`
+	Ads         []AdRef         `json:"ads"`
+	DatePreset  string          `json:"date_preset"`
+}
+
+type AdMetrics struct {
+	Impressions int64   `json:"impressions"`
+	Clicks      int64   `json:"clicks"`
+	SpendMicros int64   `json:"spend_micros"`
+	Conversions float64 `json:"conversions"`
+	VideoViews  int64   `json:"video_views"`
+}
+
+type InsightsResponse struct {
+	Metrics map[string]AdMetrics `json:"metrics"` // creative_id -> métricas
+}
+
+type StatusRequest struct {
+	Credentials json.RawMessage `json:"credentials"`
+	Account     AccountRef      `json:"account"`
+	Ads         []AdRef         `json:"ads"`
+	Status      string          `json:"status"` // ACTIVE | PAUSED
+}

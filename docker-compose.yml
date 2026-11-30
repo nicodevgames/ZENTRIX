@@ -1,0 +1,112 @@
+# ZENTRIX: plataforma de publicidad automatizada para operadores de casino con licencia.
+#
+#   cp .env.example .env    # completa las claves
+#   docker compose up --build
+#
+# Por defecto los anuncios van al conector SANDBOX (no gasta dinero).
+# Para publicar de verdad: ADS_META_URL=http://ads-meta:8000 y ADS_GOOGLE_URL=http://ads-google:8000 en .env
+
+x-py: &py
+  restart: unless-stopped
+  user: "1000:1000"
+  environment: &pyenv
+    MEDIA_DIR: /data
+  volumes:
+    - media:/data
+  depends_on:
+    media-init:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: zentrix
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-zentrix}
+      POSTGRES_DB: zentrix
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zentrix"]
+      interval: 3s
+      retries: 20
+
+  media-init:
+    image: alpine:3.20
+    command: sh -c "mkdir -p /data/videos /data/assets && chown -R 1000:1000 /data"
+    volumes:
+      - media:/data
+
+  orchestrator:
+    build: ./services/orchestrator
+    restart: unless-stopped
+    ports: ["8080:8080"]
+    environment:
+      DATABASE_URL: postgres://zentrix:${POSTGRES_PASSWORD:-zentrix}@postgres:5432/zentrix
+      ADMIN_API_KEY: ${ADMIN_API_KEY:?define ADMIN_API_KEY en .env}
+      MASTER_KEY: ${MASTER_KEY:?define MASTER_KEY en .env}
+      COMPLIANCE_URL: http://compliance:8081
+      CREATIVE_AI_URL: http://creative-ai:8000
+      VIDEO_RENDERER_URL: http://video-renderer:8000
+      ADS_META_URL: ${ADS_META_URL:-http://ads-sandbox-meta:8000}
+      ADS_GOOGLE_URL: ${ADS_GOOGLE_URL:-http://ads-sandbox-google:8000}
+      MEDIA_DIR: /data
+      WORKERS: ${WORKERS:-4}
+      OPTIMIZE_INTERVAL_MIN: ${OPTIMIZE_INTERVAL_MIN:-60}
+    volumes:
+      - media:/data:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  compliance:
+    build: ./services/compliance
+    restart: unless-stopped
+    environment:
+      ADDR: ":8081"
+
+  creative-ai:
+    <<: *py
+    build: ./services/creative-ai
+    environment:
+      <<: *pyenv
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      CLAUDE_MODEL: ${CLAUDE_MODEL:-claude-opus-5-5}
+      CLAUDE_EFFORT: ${CLAUDE_EFFORT:-high}
+      CREATIVE_AI_OFFLINE: ${CREATIVE_AI_OFFLINE:-0}
+
+  video-renderer:
+    <<: *py
+    build: ./services/video-renderer
+    environment:
+      <<: *pyenv
+      TTS_PROVIDER: ${TTS_PROVIDER:-none}
+      ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-}
+      ELEVENLABS_VOICE_ID: ${ELEVENLABS_VOICE_ID:-}
+
+  ads-meta:
+    <<: *py
+    build: ./services/ads-meta
+
+  ads-google:
+    <<: *py
+    build: ./services/ads-google
+
+  ads-sandbox-meta:
+    <<: *py
+    build: ./services/ads-sandbox
+    environment:
+      <<: *pyenv
+      SANDBOX_PLATFORM: meta
+
+  ads-sandbox-google:
+    <<: *py
+    build: ./services/ads-sandbox
+    environment:
+      <<: *pyenv
+      SANDBOX_PLATFORM: google
+
+volumes:
+  pgdata:
+  media:

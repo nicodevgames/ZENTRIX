@@ -1,0 +1,362 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Pipeline: brief -> guiones (IA) -> compliance (con auto-corrección) -> render de videos
+// -> revisión humana o publicación automática en Meta / Google Ads.
+type Pipeline struct {
+	store       *Store
+	svc         *Services
+	sealer      *Sealer
+	maxRevision int
+	formats     []string
+	workers     int
+}
+
+func (p *Pipeline) Run(ctx context.Context) {
+	sem := make(chan struct{}, p.workers)
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		for _, step := range []struct {
+			from, to string
+			fn       func(context.Context, *Campaign) error
+		}{
+			{"queued", "generating", p.produce},
+			{"approved", "publishing", p.publish},
+		} {
+			for {
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				c, err := p.store.ClaimCampaign(ctx, step.from, step.to)
+				if err != nil {
+					<-sem
+					if !errors.Is(err, ErrNotFound) {
+						slog.Error("claim", "err", err)
+					}
+					break
+				}
+				go func(c *Campaign, fn func(context.Context, *Campaign) error) {
+					defer func() { <-sem }()
+					defer func() {
+						if r := recover(); r != nil {
+							p.fail(ctx, c, fmt.Errorf("panic: %v", r))
+						}
+					}()
+					if err := fn(ctx, c); err != nil {
+						p.fail(ctx, c, err)
+					}
+				}(c, step.fn)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (p *Pipeline) fail(ctx context.Context, c *Campaign, err error) {
+	slog.Error("campaña falló", "campaign", c.ID, "err", err)
+	p.store.SetCampaignStatus(ctx, c.ID, "failed", err.Error())
+	p.store.LogEvent(ctx, c.ID, "failed", map[string]string{"error": err.Error()})
+}
+
+// complianceTenant arma la información regulatoria del operador.
+func (p *Pipeline) complianceTenant(ctx context.Context, tenantID string) (ComplianceTenant, []AdAccount, error) {
+	lics, err := p.store.Licenses(ctx, tenantID)
+	if err != nil {
+		return ComplianceTenant{}, nil, err
+	}
+	accts, err := p.store.AdAccounts(ctx, tenantID)
+	if err != nil {
+		return ComplianceTenant{}, nil, err
+	}
+	ct := ComplianceTenant{PlatformCertifications: map[string][]string{}}
+	for _, l := range lics {
+		ct.Licenses = append(ct.Licenses, ComplianceLicense{Jurisdiction: l.Jurisdiction, ExpiresAt: l.ExpiresAt})
+	}
+	for _, a := range accts {
+		ct.PlatformCertifications[a.Platform] = a.CertifiedCountries
+	}
+	return ct, accts, nil
+}
+
+func (p *Pipeline) precheck(ctx context.Context, c *Campaign) (*ComplianceResponse, ComplianceTenant, []AdAccount, error) {
+	ct, accts, err := p.complianceTenant(ctx, c.TenantID)
+	if err != nil {
+		return nil, ct, nil, err
+	}
+	var pre ComplianceResponse
+	err = p.svc.post(ctx, p.svc.Compliance+"/v1/check", 15*time.Second, ComplianceRequest{
+		Tenant: ct, Countries: c.Countries, Platforms: c.Platforms, AgeMin: c.AgeMin,
+	}, &pre)
+	return &pre, ct, accts, err
+}
+
+func toComplianceCreative(s Script) *ComplianceCreative {
+	scenes := make([]string, len(s.Scenes))
+	for i, sc := range s.Scenes {
+		scenes[i] = sc.Text + " " + sc.Visual
+	}
+	return &ComplianceCreative{Headline: s.Headline, PrimaryText: s.PrimaryText, Voiceover: s.Voiceover, Scenes: scenes, CTA: s.CTA, Disclaimer: s.Disclaimer}
+}
+
+func blocking(vs []Violation) []Violation {
+	var out []Violation
+	for _, v := range vs {
+		if v.Severity == "block" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// produce genera guiones, los valida, los corrige y renderiza los videos.
+func (p *Pipeline) produce(ctx context.Context, c *Campaign) error {
+	p.store.LogEvent(ctx, c.ID, "started", nil)
+
+	pre, ct, _, err := p.precheck(ctx, c)
+	if err != nil {
+		return fmt.Errorf("compliance: %w", err)
+	}
+	// La edad mínima de segmentación nunca baja de lo que exige la jurisdicción más estricta.
+	ageMin := max(c.AgeMin, pre.RequiredAgeMin)
+	if !pre.Approved {
+		// Edad baja se corrige sola; lo demás (licencias, certificaciones) bloquea.
+		var hard []Violation
+		for _, v := range blocking(pre.Violations) {
+			if v.Code != "AGE_TOO_LOW" {
+				hard = append(hard, v)
+			}
+		}
+		if len(hard) > 0 {
+			p.store.LogEvent(ctx, c.ID, "rejected", pre)
+			return p.store.SetCampaignStatus(ctx, c.ID, "rejected", summarize(hard))
+		}
+	}
+	if ageMin != c.AgeMin {
+		p.store.db.Exec(ctx, `UPDATE campaigns SET age_min=$2 WHERE id=$1`, c.ID, ageMin)
+		p.store.LogEvent(ctx, c.ID, "age_min_raised", map[string]int{"from": c.AgeMin, "to": ageMin})
+		c.AgeMin = ageMin
+	}
+
+	tenant, err := p.store.GetTenant(ctx, c.TenantID)
+	if err != nil {
+		return err
+	}
+
+	// 1. Guiones con IA.
+	var scripts ScriptsResponse
+	err = p.svc.post(ctx, p.svc.CreativeAI+"/v1/scripts", 10*time.Minute, ScriptsRequest{
+		Brand: tenant.Brand, Brief: c.Brief, Language: c.Language, Countries: c.Countries, Variants: c.Variants,
+		AgeMin: ageMin, RequiredDisclaimers: pre.RequiredDisclaimers, LandingURL: c.LandingURL,
+	}, &scripts)
+	if err != nil {
+		return fmt.Errorf("creative-ai: %w", err)
+	}
+	if len(scripts.Variants) == 0 {
+		return errors.New("creative-ai no devolvió variantes")
+	}
+	p.store.LogEvent(ctx, c.ID, "scripts_generated", map[string]int{"variants": len(scripts.Variants)})
+
+	// 2. Compliance por variante, con bucle de auto-corrección.
+	type approvedScript struct {
+		creative *Creative
+		script   Script
+	}
+	var approved []approvedScript
+	for i, s := range scripts.Variants {
+		var res ComplianceResponse
+		for attempt := 0; ; attempt++ {
+			err := p.svc.post(ctx, p.svc.Compliance+"/v1/check", 15*time.Second, ComplianceRequest{
+				Tenant: ct, Countries: c.Countries, Platforms: c.Platforms, AgeMin: ageMin, Creative: toComplianceCreative(s),
+			}, &res)
+			if err != nil {
+				return fmt.Errorf("compliance: %w", err)
+			}
+			if res.Approved || attempt >= p.maxRevision {
+				break
+			}
+			p.store.LogEvent(ctx, c.ID, "revising_variant", map[string]any{"variant": i, "violations": blocking(res.Violations)})
+			var revised Script
+			if err := p.svc.post(ctx, p.svc.CreativeAI+"/v1/scripts/revise", 5*time.Minute, ReviseRequest{
+				Script: s, Violations: blocking(res.Violations), Language: c.Language, AgeMin: ageMin, RequiredDisclaimers: pre.RequiredDisclaimers,
+			}, &revised); err != nil {
+				return fmt.Errorf("creative-ai revise: %w", err)
+			}
+			s = revised
+		}
+		scriptJSON, _ := json.Marshal(s)
+		resJSON, _ := json.Marshal(res)
+		cr := &Creative{CampaignID: c.ID, Variant: i, Script: scriptJSON, Compliance: resJSON, Approved: res.Approved}
+		if err := p.store.UpsertCreative(ctx, cr); err != nil {
+			return err
+		}
+		if res.Approved {
+			approved = append(approved, approvedScript{cr, s})
+		}
+	}
+	if len(approved) == 0 {
+		return p.store.SetCampaignStatus(ctx, c.ID, "rejected", "ninguna variante pasó compliance tras las correcciones automáticas")
+	}
+
+	// 3. Render de videos en paralelo (todos los formatos por variante).
+	p.store.SetCampaignStatus(ctx, c.ID, "rendering", "")
+	disclaimer := approved[0].script.Disclaimer
+	var wg sync.WaitGroup
+	errs := make(chan error, len(approved))
+	for _, a := range approved {
+		wg.Add(1)
+		go func(a approvedScript) {
+			defer wg.Done()
+			var rr RenderResponse
+			d := a.script.Disclaimer
+			if d == "" {
+				d = disclaimer
+			}
+			if err := p.svc.post(ctx, p.svc.VideoRenderer+"/v1/render", 15*time.Minute, RenderRequest{
+				JobID: fmt.Sprintf("%s/v%d", c.ID, a.creative.Variant), Script: a.script, Brand: tenant.Brand,
+				Formats: p.formats, AgeBadge: fmt.Sprintf("%d+", ageMin), Disclaimer: d, Language: c.Language,
+			}, &rr); err != nil {
+				errs <- fmt.Errorf("render v%d: %w", a.creative.Variant, err)
+				return
+			}
+			a.creative.Videos, _ = json.Marshal(rr.Videos)
+			if err := p.store.UpsertCreative(ctx, a.creative); err != nil {
+				errs <- err
+			}
+		}(a)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		return err
+	}
+	p.store.LogEvent(ctx, c.ID, "videos_rendered", map[string]int{"variants": len(approved)})
+
+	if c.AutoPublish {
+		if ok, err := p.store.TransitionCampaign(ctx, c.ID, "rendering", "publishing"); err != nil || !ok {
+			return err
+		}
+		c.Status = "publishing"
+		return p.publish(ctx, c)
+	}
+	return p.store.SetCampaignStatus(ctx, c.ID, "review", "")
+}
+
+// publish sube los creativos aprobados a cada plataforma.
+func (p *Pipeline) publish(ctx context.Context, c *Campaign) error {
+	// Revalidar: las licencias/certificaciones pueden haber cambiado desde la generación.
+	pre, _, accts, err := p.precheck(ctx, c)
+	if err != nil {
+		return fmt.Errorf("compliance: %w", err)
+	}
+	if !pre.Approved {
+		p.store.LogEvent(ctx, c.ID, "rejected", pre)
+		return p.store.SetCampaignStatus(ctx, c.ID, "rejected", summarize(blocking(pre.Violations)))
+	}
+	creatives, err := p.store.Creatives(ctx, c.ID)
+	if err != nil {
+		return err
+	}
+	var pcs []PublishCreative
+	for _, cr := range creatives {
+		if !cr.Approved {
+			continue
+		}
+		var s Script
+		var vids map[string]VideoFile
+		json.Unmarshal(cr.Script, &s)
+		json.Unmarshal(cr.Videos, &vids)
+		if len(vids) == 0 {
+			continue
+		}
+		pcs = append(pcs, PublishCreative{CreativeID: cr.ID, Headline: s.Headline, PrimaryText: s.PrimaryText, Description: s.Description, CTA: s.CTA, Videos: vids})
+	}
+	if len(pcs) == 0 {
+		return errors.New("no hay creativos aprobados con video para publicar")
+	}
+	existing, _ := p.store.Publications(ctx, c.ID)
+	already := map[string]bool{}
+	for _, pub := range existing {
+		already[pub.Platform] = true
+	}
+
+	var failures []string
+	published := 0
+	for _, platform := range c.Platforms {
+		if already[platform] {
+			published++
+			continue
+		}
+		url, ok := p.svc.Ads[platform]
+		if !ok {
+			failures = append(failures, platform+": conector no configurado")
+			continue
+		}
+		var acct *AdAccount
+		for i := range accts {
+			if accts[i].Platform == platform {
+				acct = &accts[i]
+			}
+		}
+		if acct == nil {
+			failures = append(failures, platform+": el operador no conectó su cuenta")
+			continue
+		}
+		creds, err := p.sealer.Open(acct.CredentialsEnc)
+		if err != nil {
+			failures = append(failures, platform+": no se pudieron descifrar las credenciales")
+			continue
+		}
+		var out PublishResponse
+		err = p.svc.post(ctx, url+"/v1/publish", 20*time.Minute, PublishRequest{
+			Credentials: creds,
+			Account:     AccountRef{ExternalID: acct.ExternalID, Config: acct.Config},
+			Campaign: PublishCampaign{
+				Name: c.Name, Countries: c.Countries, AgeMin: c.AgeMin, DailyBudgetCents: c.DailyBudgetCents,
+				Currency: c.Currency, LandingURL: c.LandingURL, Language: c.Language, Activate: c.ActivateOnPublish,
+			},
+			Creatives: pcs,
+		}, &out)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", platform, err))
+			continue
+		}
+		campIDs, _ := json.Marshal(out.CampaignExternalIDs)
+		p.store.AddPublication(ctx, &Publication{CampaignID: c.ID, Platform: platform, ExternalIDs: campIDs, Status: "campaign"})
+		for _, ad := range out.Ads {
+			ids, _ := json.Marshal(ad.ExternalIDs)
+			cid := ad.CreativeID
+			p.store.AddPublication(ctx, &Publication{CampaignID: c.ID, CreativeID: &cid, Platform: platform, ExternalIDs: ids, Status: strings.ToLower(ad.Status)})
+		}
+		p.store.LogEvent(ctx, c.ID, "published", map[string]any{"platform": platform, "ads": len(out.Ads), "warnings": out.Warnings})
+		published++
+	}
+	if published == 0 {
+		return errors.New(strings.Join(failures, "; "))
+	}
+	return p.store.SetCampaignStatus(ctx, c.ID, "live", strings.Join(failures, "; "))
+}
+
+func summarize(vs []Violation) string {
+	parts := make([]string, 0, len(vs))
+	for _, v := range vs {
+		parts = append(parts, v.Code+": "+v.Message)
+	}
+	return strings.Join(parts, "; ")
+}

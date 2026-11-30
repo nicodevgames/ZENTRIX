@@ -1,0 +1,212 @@
+"""creative-ai: genera guiones de video y copies de anuncios con Claude.
+
+Cada variante trae un ángulo creativo distinto (para pruebas A/B), escenas con
+duración, voz en off, CTA y el aviso legal obligatorio de cada jurisdicción.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+
+import anthropic
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+log = logging.getLogger("creative-ai")
+logging.basicConfig(level=logging.INFO)
+
+MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5-5")
+EFFORT = os.getenv("CLAUDE_EFFORT", "high")
+OFFLINE = os.getenv("CREATIVE_AI_OFFLINE") == "1"  # solo para desarrollo, sin llamar a la API
+
+app = FastAPI(title="ZENTRIX creative-ai")
+client = None if OFFLINE else anthropic.Anthropic()
+
+
+# ---------- modelos (coinciden con el contrato del orquestador) ----------
+
+
+class Scene(BaseModel):
+    text: str = Field(description="Texto corto en pantalla (máx. ~7 palabras)")
+    visual: str = Field(description="Descripción del fondo/plano: colores, objetos, movimiento")
+    duration_s: float = Field(description="Duración de la escena en segundos (2 a 5)")
+
+
+class Script(BaseModel):
+    angle: str = Field(description="Ángulo creativo de esta variante, p. ej. 'emoción en vivo', 'bono de bienvenida'")
+    headline: str = Field(description="Titular del anuncio (máx. 40 caracteres)")
+    primary_text: str = Field(description="Texto principal del anuncio (máx. 125 caracteres)")
+    description: str = Field(description="Descripción corta (máx. 30 caracteres)")
+    voiceover: str = Field(description="Locución completa del video")
+    cta: str = Field(description="Llamado a la acción corto")
+    disclaimer: str = Field(description="Aviso legal: edad mínima y mensaje de juego responsable obligatorio")
+    scenes: list[Scene]
+    hashtags: list[str]
+
+
+class ScriptSet(BaseModel):
+    variants: list[Script]
+
+
+class ScriptsRequest(BaseModel):
+    brand: dict = {}
+    brief: dict | str
+    language: str = "es"
+    countries: list[str]
+    variants: int = 3
+    age_min: int = 18
+    required_disclaimers: dict[str, list[str]] = {}
+    landing_url: str = ""
+
+
+class Violation(BaseModel):
+    code: str
+    severity: str = "block"
+    field: str = ""
+    message: str
+
+
+class ReviseRequest(BaseModel):
+    script: Script
+    violations: list[Violation]
+    language: str = "es"
+    age_min: int = 18
+    required_disclaimers: dict[str, list[str]] = {}
+
+
+# ---------- prompts ----------
+
+SYSTEM = """Eres el director creativo de una agencia especializada en publicidad para operadores de casino y apuestas con licencia.
+Escribes guiones para anuncios de video cortos (Reels, Shorts, Stories, YouTube) y sus textos para Meta Ads y Google Ads.
+
+Reglas que SIEMPRE cumples (son requisitos legales y de las plataformas, no sugerencias):
+- Nunca prometas ganancias, ni seguras ni probables. Nada de "gana seguro", "sin riesgo", "dinero fácil", "garantizado".
+- Nunca presentes el juego como solución a problemas económicos, alternativa al trabajo, ni forma de recuperar pérdidas.
+- Nunca asocies el juego con éxito social, sexual o profesional.
+- Nada que atraiga a menores: ni personajes infantiles, ni escuelas, ni estética de dibujos animados, ni la palabra niños/kids.
+- Sin presión ni urgencia engañosa ("no lo pienses", "ahora o nunca").
+- Siempre incluye en `disclaimer` la edad mínima con el formato exacto "{age}+" y al menos uno de los avisos obligatorios por país.
+- Muestra el aviso de edad también en la última escena.
+
+Sí puedes vender: entretenimiento, emoción, variedad de juegos, mesas en vivo, experiencia de usuario, rapidez de pagos,
+seguridad y licencia, atención 24/7 y bonos (siempre "aplican términos y condiciones").
+
+Estilo de video: ritmo rápido, 15 a 25 segundos en total, 4 a 7 escenas, texto en pantalla muy corto y legible,
+la primera escena engancha en menos de 2 segundos. Cada variante usa un ángulo creativo claramente distinto."""
+
+
+def _brief_text(req: ScriptsRequest) -> str:
+    disclaimers = "\n".join(f"- {c}: uno de {', '.join(repr(d) for d in ds)}" for c, ds in req.required_disclaimers.items())
+    return f"""Genera {req.variants} variantes de anuncio de video.
+
+Idioma: {req.language}
+Países / jurisdicciones: {', '.join(req.countries)}
+Edad mínima: {req.age_min}+
+Avisos obligatorios por jurisdicción (incluye al menos uno de cada lista en el disclaimer):
+{disclaimers or '- (ninguno adicional)'}
+URL de destino: {req.landing_url}
+
+Marca:
+{json.dumps(req.brand, ensure_ascii=False, indent=2)}
+
+Brief del cliente:
+{req.brief if isinstance(req.brief, str) else json.dumps(req.brief, ensure_ascii=False, indent=2)}"""
+
+
+def _call(user: str) -> BaseModel:
+    resp = client.beta.messages.parse(
+        model=MODEL,
+        max_tokens=16000,
+        system=SYSTEM,
+        thinking={"type": "adaptive"},
+        output_config={"effort": EFFORT},
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+        messages=[{"role": "user", "content": user}],
+        output_format=ScriptSet,
+    )
+    if resp.stop_reason == "refusal":
+        raise HTTPException(422, "el modelo rechazó el brief; revísalo")
+    if resp.stop_reason == "max_tokens" or resp.parsed_output is None:
+        raise HTTPException(502, f"respuesta incompleta del modelo (stop_reason={resp.stop_reason})")
+    log.info("tokens in=%s out=%s", resp.usage.input_tokens, resp.usage.output_tokens)
+    return resp.parsed_output
+
+
+# ---------- modo offline (desarrollo) ----------
+
+
+def _offline_variants(req: ScriptsRequest) -> ScriptSet:
+    disclaimer_parts = [f"{req.age_min}+"]
+    for ds in req.required_disclaimers.values():
+        if ds and ds[0] not in disclaimer_parts:
+            disclaimer_parts.append(ds[0].capitalize())
+    disclaimer = ". ".join(disclaimer_parts) + "."
+    name = req.brand.get("name", "Tu casino")
+    angles = ["Mesas en vivo", "Variedad de juegos", "Pagos rápidos", "Atención 24/7", "Bono de bienvenida"]
+    out = []
+    for i in range(req.variants):
+        angle = angles[i % len(angles)]
+        out.append(Script(
+            angle=angle,
+            headline=f"{name}: {angle}",
+            primary_text=f"Descubre {angle.lower()} en {name}. Entretenimiento con licencia.",
+            description="Juega con licencia",
+            voiceover=f"{name}. {angle}. Entretenimiento responsable para adultos.",
+            cta="Conoce más",
+            disclaimer=disclaimer,
+            scenes=[
+                Scene(text=name, visual="logo sobre fondo con luces", duration_s=2.5),
+                Scene(text=angle, visual="mesa de juego con luces de neón", duration_s=3.5),
+                Scene(text="Con licencia y seguro", visual="escudo y candado", duration_s=3),
+                Scene(text=f"Conoce más · {disclaimer}", visual="logo y botón", duration_s=3),
+            ],
+            hashtags=["casino", "entretenimiento"],
+        ))
+    return ScriptSet(variants=out)
+
+
+# ---------- endpoints ----------
+
+
+@app.get("/healthz")
+def healthz():
+    return "ok"
+
+
+@app.post("/v1/scripts", response_model=ScriptSet)
+def scripts(req: ScriptsRequest):
+    req.variants = max(1, min(req.variants, 10))
+    if OFFLINE:
+        return _offline_variants(req)
+    result = _call(_brief_text(req))
+    return ScriptSet(variants=result.variants[: req.variants])
+
+
+@app.post("/v1/scripts/revise", response_model=Script)
+def revise(req: ReviseRequest):
+    if OFFLINE:
+        fixed = req.script.model_copy()
+        fixed.disclaimer = f"{req.age_min}+. " + ". ".join(ds[0].capitalize() for ds in req.required_disclaimers.values() if ds) + "."
+        return fixed
+    problems = "\n".join(f"- [{v.code}] campo `{v.field}`: {v.message}" for v in req.violations)
+    disclaimers = "\n".join(f"- {c}: uno de {ds}" for c, ds in req.required_disclaimers.items())
+    user = f"""El revisor de cumplimiento rechazó este guion. Corrígelo cambiando lo mínimo necesario y conservando el ángulo creativo.
+Devuelve exactamente 1 variante.
+
+Problemas detectados:
+{problems}
+
+Edad mínima: {req.age_min}+
+Avisos obligatorios:
+{disclaimers or '- (ninguno adicional)'}
+Idioma: {req.language}
+
+Guion original:
+{req.script.model_dump_json(indent=2)}"""
+    result = _call(user)
+    if not result.variants:
+        raise HTTPException(502, "el modelo no devolvió la variante corregida")
+    return result.variants[0]
