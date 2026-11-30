@@ -41,7 +41,9 @@ services:
   orchestrator:
     build: ./services/orchestrator
     restart: unless-stopped
-    ports: ["8080:8080"]
+    # Solo localhost por defecto: Docker se salta ufw, así que no se expone a internet.
+    # Accede por túnel SSH o pon un proxy HTTPS (Caddy/Nginx) delante.
+    ports: ["${BIND_ADDR:-127.0.0.1}:8080:8080"]
     environment:
       DATABASE_URL: postgres://zentrix:${POSTGRES_PASSWORD:-zentrix}@postgres:5432/zentrix
       ADMIN_API_KEY: ${ADMIN_API_KEY:?define ADMIN_API_KEY en .env}
