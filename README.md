@@ -47,6 +47,23 @@ Seguridad por defecto:
 - Las credenciales de Meta y Google se guardan cifradas con AES-256-GCM.
 - Si el orquestador se reinicia a mitad de una publicación, la campaña pasa a `failed` en vez de reintentar, para no duplicar anuncios pagados.
 
+## Panel web
+
+Al levantar la plataforma, el panel queda en `http://localhost:8080`. Se entra con `ADMIN_API_KEY`. Desde el panel:
+
+- **Ajustes**: pegar la clave de Claude. Se verifica antes de guardarse y queda cifrada.
+- **Clientes**: crear clientes **B2B** (proveedores de herramientas para casinos: sin licencias ni avisos de juego) o **Casino** (B2C: exige licencia y certificación de Meta/Google). Ahí se configura la marca (logo, colores, fondos, música), se conectan Meta y Google y se cargan las licencias.
+- **Campañas**: crear una campaña en modo revisión, en pausa o automático; ver los videos en los tres formatos, aprobar, activar o pausar, y seguir métricas y actividad.
+- **Piloto automático**: por cliente. Cada N días crea una campaña nueva con ángulos no usados, la publica, la activa, optimiza las variantes y retira la anterior.
+
+### Abrirlo desde el navegador con HTTPS
+
+Con los puertos 80 y 443 libres en el servidor, pon en `.env` `DOMAIN=<tu dominio>`. Sin dominio propio sirve `<ip-con-guiones>.sslip.io`, por ejemplo `162-243-162-154.sslip.io`. Después:
+
+```bash
+docker compose --profile https up -d
+```
+
 ## Arranque rápido
 
 ```bash

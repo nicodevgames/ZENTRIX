@@ -83,7 +83,11 @@ func main() {
 	}
 	go opt.Run(ctx)
 
-	api := &API{store: store, svc: svc, sealer: sealer, apiKey: apiKey, mediaDir: env("MEDIA_DIR", "/data")}
+	ctl := &AdsControl{store: store, svc: svc, sealer: sealer}
+	auto := &Autopilot{store: store, ctl: ctl, interval: time.Duration(envInt("AUTOPILOT_INTERVAL_MIN", 10)) * time.Minute}
+	go auto.Run(ctx)
+
+	api := &API{store: store, svc: svc, sealer: sealer, ctl: ctl, apiKey: apiKey, mediaDir: env("MEDIA_DIR", "/data")}
 	srv := &http.Server{Addr: env("ADDR", ":8080"), Handler: api.Routes(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

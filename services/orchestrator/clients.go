@@ -91,6 +91,7 @@ type Script struct {
 }
 
 type ScriptsRequest struct {
+	Kind                string              `json:"kind"`
 	Brand               json.RawMessage     `json:"brand"`
 	Brief               json.RawMessage     `json:"brief"`
 	Language            string              `json:"language"`
@@ -99,6 +100,7 @@ type ScriptsRequest struct {
 	AgeMin              int                 `json:"age_min"`
 	RequiredDisclaimers map[string][]string `json:"required_disclaimers"`
 	LandingURL          string              `json:"landing_url"`
+	AnthropicAPIKey     string              `json:"anthropic_api_key,omitempty"`
 }
 
 type ScriptsResponse struct {
@@ -111,6 +113,7 @@ type ReviseRequest struct {
 	Language            string              `json:"language"`
 	AgeMin              int                 `json:"age_min"`
 	RequiredDisclaimers map[string][]string `json:"required_disclaimers"`
+	AnthropicAPIKey     string              `json:"anthropic_api_key,omitempty"`
 }
 
 type ComplianceTenant struct {
@@ -133,6 +136,7 @@ type ComplianceCreative struct {
 }
 
 type ComplianceRequest struct {
+	Kind      string              `json:"kind"`
 	Tenant    ComplianceTenant    `json:"tenant"`
 	Countries []string            `json:"countries"`
 	Platforms []string            `json:"platforms"`

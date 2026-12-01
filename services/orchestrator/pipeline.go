@@ -100,9 +100,13 @@ func (p *Pipeline) precheck(ctx context.Context, c *Campaign) (*ComplianceRespon
 	if err != nil {
 		return nil, ct, nil, err
 	}
+	kind := "operator"
+	if t, err := p.store.GetTenant(ctx, c.TenantID); err == nil {
+		kind = t.Kind
+	}
 	var pre ComplianceResponse
 	err = p.svc.post(ctx, p.svc.Compliance+"/v1/check", 15*time.Second, ComplianceRequest{
-		Tenant: ct, Countries: c.Countries, Platforms: c.Platforms, AgeMin: c.AgeMin,
+		Kind: kind, Tenant: ct, Countries: c.Countries, Platforms: c.Platforms, AgeMin: c.AgeMin,
 	}, &pre)
 	return &pre, ct, accts, err
 }
@@ -159,11 +163,12 @@ func (p *Pipeline) produce(ctx context.Context, c *Campaign) error {
 		return err
 	}
 
-	// 1. Guiones con IA.
+	// 1. Guiones con IA (con la clave de Claude guardada en Ajustes, si existe).
+	claudeKey := p.setting(ctx, SettingAnthropicKey)
 	var scripts ScriptsResponse
 	err = p.svc.post(ctx, p.svc.CreativeAI+"/v1/scripts", 10*time.Minute, ScriptsRequest{
-		Brand: tenant.Brand, Brief: c.Brief, Language: c.Language, Countries: c.Countries, Variants: c.Variants,
-		AgeMin: ageMin, RequiredDisclaimers: pre.RequiredDisclaimers, LandingURL: c.LandingURL,
+		Kind: tenant.Kind, Brand: tenant.Brand, Brief: c.Brief, Language: c.Language, Countries: c.Countries, Variants: c.Variants,
+		AgeMin: ageMin, RequiredDisclaimers: pre.RequiredDisclaimers, LandingURL: c.LandingURL, AnthropicAPIKey: claudeKey,
 	}, &scripts)
 	if err != nil {
 		return fmt.Errorf("creative-ai: %w", err)
@@ -183,7 +188,7 @@ func (p *Pipeline) produce(ctx context.Context, c *Campaign) error {
 		var res ComplianceResponse
 		for attempt := 0; ; attempt++ {
 			err := p.svc.post(ctx, p.svc.Compliance+"/v1/check", 15*time.Second, ComplianceRequest{
-				Tenant: ct, Countries: c.Countries, Platforms: c.Platforms, AgeMin: ageMin, Creative: toComplianceCreative(s),
+				Kind: tenant.Kind, Tenant: ct, Countries: c.Countries, Platforms: c.Platforms, AgeMin: ageMin, Creative: toComplianceCreative(s),
 			}, &res)
 			if err != nil {
 				return fmt.Errorf("compliance: %w", err)
@@ -194,7 +199,7 @@ func (p *Pipeline) produce(ctx context.Context, c *Campaign) error {
 			p.store.LogEvent(ctx, c.ID, "revising_variant", map[string]any{"variant": i, "violations": blocking(res.Violations)})
 			var revised Script
 			if err := p.svc.post(ctx, p.svc.CreativeAI+"/v1/scripts/revise", 5*time.Minute, ReviseRequest{
-				Script: s, Violations: blocking(res.Violations), Language: c.Language, AgeMin: ageMin, RequiredDisclaimers: pre.RequiredDisclaimers,
+				Script: s, Violations: blocking(res.Violations), Language: c.Language, AgeMin: ageMin, RequiredDisclaimers: pre.RequiredDisclaimers, AnthropicAPIKey: claudeKey,
 			}, &revised); err != nil {
 				return fmt.Errorf("creative-ai revise: %w", err)
 			}
@@ -230,7 +235,7 @@ func (p *Pipeline) produce(ctx context.Context, c *Campaign) error {
 			}
 			if err := p.svc.post(ctx, p.svc.VideoRenderer+"/v1/render", 15*time.Minute, RenderRequest{
 				JobID: fmt.Sprintf("%s/v%d", c.ID, a.creative.Variant), Script: a.script, Brand: tenant.Brand,
-				Formats: p.formats, AgeBadge: fmt.Sprintf("%d+", ageMin), Disclaimer: d, Language: c.Language,
+				Formats: p.formats, AgeBadge: ageBadge(tenant.Kind, ageMin), Disclaimer: d, Language: c.Language,
 			}, &rr); err != nil {
 				errs <- fmt.Errorf("render v%d: %w", a.creative.Variant, err)
 				return
@@ -359,4 +364,28 @@ func summarize(vs []Violation) string {
 		parts = append(parts, v.Code+": "+v.Message)
 	}
 	return strings.Join(parts, "; ")
+}
+
+const SettingAnthropicKey = "anthropic_api_key"
+
+// setting devuelve un ajuste descifrado, o "" si no existe.
+func (p *Pipeline) setting(ctx context.Context, key string) string {
+	enc, _, err := p.store.GetSetting(ctx, key)
+	if err != nil {
+		return ""
+	}
+	plain, err := p.sealer.Open(enc)
+	if err != nil {
+		slog.Error("no se pudo descifrar el ajuste", "key", key, "err", err)
+		return ""
+	}
+	return string(plain)
+}
+
+// Los anuncios B2B (herramientas para casinos) no llevan sello de edad.
+func ageBadge(kind string, ageMin int) string {
+	if kind == "b2b" {
+		return ""
+	}
+	return fmt.Sprintf("%d+", ageMin)
 }

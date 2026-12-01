@@ -19,10 +19,10 @@ logging.basicConfig(level=logging.INFO)
 
 MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-5-5")
 EFFORT = os.getenv("CLAUDE_EFFORT", "high")
-OFFLINE = os.getenv("CREATIVE_AI_OFFLINE") == "1"  # solo para desarrollo, sin llamar a la API
+OFFLINE = os.getenv("CREATIVE_AI_OFFLINE") == "1"  # forzar guiones de plantilla (desarrollo)
+ENV_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
 
 app = FastAPI(title="ZENTRIX creative-ai")
-client = None if OFFLINE else anthropic.Anthropic()
 
 
 # ---------- modelos (coinciden con el contrato del orquestador) ----------
@@ -51,6 +51,7 @@ class ScriptSet(BaseModel):
 
 
 class ScriptsRequest(BaseModel):
+    kind: str = "operator"  # operator (casino B2C) | b2b (herramientas para casinos)
     brand: dict = {}
     brief: dict | str
     language: str = "es"
@@ -59,6 +60,7 @@ class ScriptsRequest(BaseModel):
     age_min: int = 18
     required_disclaimers: dict[str, list[str]] = {}
     landing_url: str = ""
+    anthropic_api_key: str = ""  # la que el usuario guardó en el panel
 
 
 class Violation(BaseModel):
@@ -74,6 +76,7 @@ class ReviseRequest(BaseModel):
     language: str = "es"
     age_min: int = 18
     required_disclaimers: dict[str, list[str]] = {}
+    anthropic_api_key: str = ""
 
 
 # ---------- prompts ----------
@@ -97,6 +100,19 @@ Estilo de video: ritmo rápido, 15 a 25 segundos en total, 4 a 7 escenas, texto 
 la primera escena engancha en menos de 2 segundos. Cada variante usa un ángulo creativo claramente distinto."""
 
 
+SYSTEM_B2B = """Eres el director creativo de una agencia B2B que vende software, plataformas, servicios y herramientas
+a operadores de casino y apuestas (dueños, directores de marketing, de producto y de operaciones).
+Escribes guiones para anuncios de video cortos (Reels, Shorts, Stories, YouTube) y sus textos para Meta Ads y Google Ads.
+
+El público son empresas, no jugadores: habla de resultados de negocio (más registros, retención, ingresos, ahorro de costos,
+automatización, cumplimiento normativo, tiempo de integración, soporte, casos de éxito). Nunca invites al público a apostar.
+Las afirmaciones deben ser defendibles: sin cifras inventadas; si das un número, preséntalo como ejemplo o "hasta".
+`disclaimer` debe ser una línea corta como "Solo para empresas del sector" o "Aplican términos".
+
+Estilo de video: ritmo rápido, 15 a 25 segundos, 4 a 7 escenas, texto en pantalla muy corto y legible,
+gancho en menos de 2 segundos. Cada variante usa un ángulo claramente distinto."""
+
+
 def _brief_text(req: ScriptsRequest) -> str:
     disclaimers = "\n".join(f"- {c}: uno de {', '.join(repr(d) for d in ds)}" for c, ds in req.required_disclaimers.items())
     return f"""Genera {req.variants} variantes de anuncio de video.
@@ -115,11 +131,18 @@ Brief del cliente:
 {req.brief if isinstance(req.brief, str) else json.dumps(req.brief, ensure_ascii=False, indent=2)}"""
 
 
-def _call(user: str) -> BaseModel:
+def _key(req_key: str) -> str:
+    """Clave del panel > clave del .env > '' (modo plantilla)."""
+    if OFFLINE:
+        return ""
+    return (req_key or "").strip() or ENV_KEY
+
+
+def _call(user: str, key: str, system: str = SYSTEM) -> BaseModel:
     try:
-        return _call_api(user)
+        return _call_api(user, anthropic.Anthropic(api_key=key), system)
     except anthropic.AuthenticationError:
-        raise HTTPException(502, "Claude: ANTHROPIC_API_KEY inválida o revocada")
+        raise HTTPException(502, "Claude: la clave de API es inválida o fue revocada (cámbiala en Ajustes)")
     except anthropic.PermissionDeniedError as e:
         raise HTTPException(502, f"Claude: permiso denegado: {e.message}")
     except anthropic.RateLimitError:
@@ -131,11 +154,11 @@ def _call(user: str) -> BaseModel:
         raise HTTPException(502, f"Claude: no se pudo conectar: {e}")
 
 
-def _call_api(user: str) -> BaseModel:
+def _call_api(user: str, client: anthropic.Anthropic, system: str) -> BaseModel:
     resp = client.beta.messages.parse(
         model=MODEL,
         max_tokens=16000,
-        system=SYSTEM,
+        system=system,
         thinking={"type": "adaptive"},
         output_config={"effort": EFFORT},
         betas=["server-side-fallback-2026-07-01"],
@@ -162,21 +185,26 @@ def _offline_variants(req: ScriptsRequest) -> ScriptSet:
     disclaimer = ". ".join(disclaimer_parts) + "."
     name = req.brand.get("name", "Tu casino")
     angles = ["Mesas en vivo", "Variedad de juegos", "Pagos rápidos", "Atención 24/7", "Bono de bienvenida"]
+    if req.kind == "b2b":
+        disclaimer = "Solo para empresas del sector."
+        angles = ["Integración en días", "Más registros", "Automatiza tu marketing", "Soporte 24/7", "Cumplimiento normativo"]
     out = []
     for i in range(req.variants):
         angle = angles[i % len(angles)]
         out.append(Script(
             angle=angle,
             headline=f"{name}: {angle}",
-            primary_text=f"Descubre {angle.lower()} en {name}. Entretenimiento con licencia.",
-            description="Juega con licencia",
-            voiceover=f"{name}. {angle}. Entretenimiento responsable para adultos.",
+            primary_text=(f"{angle} para tu casino con {name}. Agenda una demo." if req.kind == "b2b"
+                          else f"Descubre {angle.lower()} en {name}. Entretenimiento con licencia."),
+            description="Agenda una demo" if req.kind == "b2b" else "Juega con licencia",
+            voiceover=(f"{name}. {angle}. La tecnología que tu casino necesita." if req.kind == "b2b"
+                       else f"{name}. {angle}. Entretenimiento responsable para adultos."),
             cta="Conoce más",
             disclaimer=disclaimer,
             scenes=[
                 Scene(text=name, visual="logo sobre fondo con luces", duration_s=2.5),
                 Scene(text=angle, visual="mesa de juego con luces de neón", duration_s=3.5),
-                Scene(text="Con licencia y seguro", visual="escudo y candado", duration_s=3),
+                Scene(text="Resultados medibles" if req.kind == "b2b" else "Con licencia y seguro", visual="gráficas y escudo", duration_s=3),
                 Scene(text=f"Conoce más · {disclaimer}", visual="logo y botón", duration_s=3),
             ],
             hashtags=["casino", "entretenimiento"],
@@ -195,15 +223,17 @@ def healthz():
 @app.post("/v1/scripts", response_model=ScriptSet)
 def scripts(req: ScriptsRequest):
     req.variants = max(1, min(req.variants, 10))
-    if OFFLINE:
+    key = _key(req.anthropic_api_key)
+    if not key:
         return _offline_variants(req)
-    result = _call(_brief_text(req))
+    result = _call(_brief_text(req), key, SYSTEM_B2B if req.kind == "b2b" else SYSTEM)
     return ScriptSet(variants=result.variants[: req.variants])
 
 
 @app.post("/v1/scripts/revise", response_model=Script)
 def revise(req: ReviseRequest):
-    if OFFLINE:
+    key = _key(req.anthropic_api_key)
+    if not key:
         fixed = req.script.model_copy()
         fixed.disclaimer = f"{req.age_min}+. " + ". ".join(ds[0].capitalize() for ds in req.required_disclaimers.values() if ds) + "."
         return fixed
@@ -222,7 +252,27 @@ Idioma: {req.language}
 
 Guion original:
 {req.script.model_dump_json(indent=2)}"""
-    result = _call(user)
+    result = _call(user, key)
     if not result.variants:
         raise HTTPException(502, "el modelo no devolvió la variante corregida")
     return result.variants[0]
+
+
+class VerifyRequest(BaseModel):
+    anthropic_api_key: str
+
+
+@app.post("/v1/verify-key")
+def verify_key(req: VerifyRequest):
+    """Valida una clave sin gastar tokens (lista modelos)."""
+    try:
+        anthropic.Anthropic(api_key=req.anthropic_api_key.strip()).models.retrieve(MODEL)
+    except anthropic.AuthenticationError:
+        raise HTTPException(400, "clave inválida o revocada")
+    except anthropic.NotFoundError:
+        raise HTTPException(400, f"la clave funciona pero no tiene acceso al modelo {MODEL}")
+    except anthropic.APIStatusError as e:
+        raise HTTPException(502, f"Claude API {e.status_code}: {e.message}")
+    except anthropic.APIConnectionError as e:
+        raise HTTPException(502, f"no se pudo conectar con Claude: {e}")
+    return {"ok": True, "model": MODEL}

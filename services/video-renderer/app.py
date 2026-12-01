@@ -197,13 +197,19 @@ def _render_format(req: RenderRequest, fmt: str, out_dir: Path, tmp: Path, voice
     badge = tmp / f"{fmt}_badge.txt"
     badge.write_text(req.age_badge, encoding="utf-8")
     bar_h = int(H * 0.085)
-    filters.append(
-        f"[body]drawbox=x=0:y=ih-{bar_h}:w=iw:h={bar_h}:color=black@0.65:t=fill,"
-        f"drawtext=fontfile={FONT_REGULAR}:textfile={disc}:fontsize={small_px}:fontcolor=white:"
-        f"x=(w-text_w)/2:y=h-{bar_h}+({bar_h}-text_h)/2,"
-        f"drawtext=fontfile={FONT}:textfile={badge}:fontsize={badge_px}:fontcolor=white:box=1:boxcolor=0xC62828:"
-        f"boxborderw={badge_px // 3}:x=w-text_w-{int(base * 0.05)}:y={int(base * 0.05)}[vd]"
-    )
+    overlay = []
+    if (req.disclaimer or req.script.disclaimer).strip():
+        overlay.append(
+            f"drawbox=x=0:y=ih-{bar_h}:w=iw:h={bar_h}:color=black@0.65:t=fill,"
+            f"drawtext=fontfile={FONT_REGULAR}:textfile={disc}:fontsize={small_px}:fontcolor=white:"
+            f"x=(w-text_w)/2:y=h-{bar_h}+({bar_h}-text_h)/2"
+        )
+    if req.age_badge.strip():
+        overlay.append(
+            f"drawtext=fontfile={FONT}:textfile={badge}:fontsize={badge_px}:fontcolor=white:box=1:boxcolor=0xC62828:"
+            f"boxborderw={badge_px // 3}:x=w-text_w-{int(base * 0.05)}:y={int(base * 0.05)}"
+        )
+    filters.append(f"[body]{','.join(overlay) or 'null'}[vd]")
     last = "vd"
     idx = n
     if logo:

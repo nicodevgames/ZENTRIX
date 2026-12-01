@@ -2,19 +2,29 @@ package main
 
 import (
 	"crypto/subtle"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
+
+//go:embed web
+var webFS embed.FS
 
 type API struct {
 	store    *Store
 	svc      *Services
 	sealer   *Sealer
+	ctl      *AdsControl
 	apiKey   string
 	mediaDir string
 }
@@ -23,36 +33,65 @@ func (a *API) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
 
+	// Panel web (estático, embebido en el binario).
+	web, _ := fs.Sub(webFS, "web")
+	static := http.FileServer(http.FS(web))
+	mux.Handle("GET /{$}", static)
+	mux.Handle("GET /app/", http.StripPrefix("/app/", static))
+
+	mux.HandleFunc("GET /v1/overview", a.overview)
+	mux.HandleFunc("GET /v1/settings", a.getSettings)
+	mux.HandleFunc("PUT /v1/settings", a.putSettings)
+	mux.HandleFunc("DELETE /v1/settings/{key}", a.deleteSetting)
+	mux.HandleFunc("POST /v1/settings/verify", a.verifySettings)
+
+	mux.HandleFunc("GET /v1/tenants", a.listTenants)
 	mux.HandleFunc("POST /v1/tenants", a.createTenant)
 	mux.HandleFunc("GET /v1/tenants/{id}", a.getTenant)
+	mux.HandleFunc("PATCH /v1/tenants/{id}", a.updateTenant)
 	mux.HandleFunc("POST /v1/tenants/{id}/licenses", a.addLicense)
+	mux.HandleFunc("DELETE /v1/tenants/{id}/licenses/{lid}", a.deleteLicense)
 	mux.HandleFunc("PUT /v1/tenants/{id}/ad-accounts/{platform}", a.putAdAccount)
+	mux.HandleFunc("DELETE /v1/tenants/{id}/ad-accounts/{platform}", a.deleteAdAccount)
+	mux.HandleFunc("PUT /v1/tenants/{id}/autopilot", a.putAutopilot)
+	mux.HandleFunc("POST /v1/tenants/{id}/assets", a.uploadAsset)
 
 	mux.HandleFunc("POST /v1/campaigns", a.createCampaign)
 	mux.HandleFunc("GET /v1/campaigns", a.listCampaigns)
 	mux.HandleFunc("GET /v1/campaigns/{id}", a.getCampaign)
 	mux.HandleFunc("POST /v1/campaigns/{id}/approve", a.approveCampaign)
+	mux.HandleFunc("POST /v1/campaigns/{id}/retry", a.retryCampaign)
 	mux.HandleFunc("POST /v1/campaigns/{id}/activate", a.setAdsStatus("ACTIVE"))
 	mux.HandleFunc("POST /v1/campaigns/{id}/pause", a.setAdsStatus("PAUSED"))
 
-	// Previsualización de los videos renderizados.
+	// Videos, miniaturas y assets.
 	mux.Handle("GET /media/", http.StripPrefix("/media/", http.FileServer(http.Dir(a.mediaDir))))
 
-	return a.auth(mux)
+	return securityHeaders(a.auth(mux))
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (a *API) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/" || strings.HasPrefix(r.URL.Path, "/app/") {
 			next.ServeHTTP(w, r)
 			return
 		}
 		key := r.Header.Get("X-API-Key")
 		if key == "" && strings.HasPrefix(r.URL.Path, "/media/") {
-			key = r.URL.Query().Get("key") // para abrir videos en el navegador
+			key = r.URL.Query().Get("key") // para <video src> en el panel
 		}
 		if subtle.ConstantTimeCompare([]byte(key), []byte(a.apiKey)) != 1 {
-			writeErr(w, http.StatusUnauthorized, errors.New("X-API-Key inválida"))
+			writeErr(w, http.StatusUnauthorized, errors.New("clave de acceso inválida"))
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -87,26 +126,171 @@ func storeErr(w http.ResponseWriter, err error) {
 	writeErr(w, http.StatusInternalServerError, err)
 }
 
-// ---------- tenants ----------
+func (a *API) overview(w http.ResponseWriter, r *http.Request) {
+	o, err := a.store.Overview(r.Context())
+	if err != nil {
+		storeErr(w, err)
+		return
+	}
+	_, _, err = a.store.GetSetting(r.Context(), SettingAnthropicKey)
+	writeJSON(w, 200, map[string]any{"overview": o, "claude_configured": err == nil})
+}
+
+// ---------- ajustes ----------
+
+func maskKey(k string) string {
+	if len(k) <= 20 {
+		return "••••"
+	}
+	return k[:14] + "…" + k[len(k)-4:]
+}
+
+func (a *API) getSettings(w http.ResponseWriter, r *http.Request) {
+	out := map[string]any{"anthropic_api_key": map[string]any{"configured": false}}
+	if enc, t, err := a.store.GetSetting(r.Context(), SettingAnthropicKey); err == nil {
+		if plain, err := a.sealer.Open(enc); err == nil {
+			out["anthropic_api_key"] = map[string]any{"configured": true, "hint": maskKey(string(plain)), "updated_at": t}
+		}
+	}
+	writeJSON(w, 200, out)
+}
+
+func (a *API) verifyClaudeKey(r *http.Request, key string) (int, error) {
+	err := a.svc.post(r.Context(), a.svc.CreativeAI+"/v1/verify-key", 30*time.Second, map[string]string{"anthropic_api_key": key}, nil)
+	if err == nil {
+		return 200, nil
+	}
+	msg := err.Error()
+	if i := strings.Index(msg, `"detail":"`); i >= 0 {
+		msg = strings.TrimSuffix(msg[i+10:], `"}`)
+	}
+	if strings.Contains(err.Error(), "HTTP 400") {
+		return 400, errors.New(msg)
+	}
+	return 502, errors.New(msg)
+}
+
+func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		AnthropicAPIKey string `json:"anthropic_api_key"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	k := strings.TrimSpace(in.AnthropicAPIKey)
+	if !strings.HasPrefix(k, "sk-ant-") || len(k) < 40 {
+		writeErr(w, 400, errors.New("eso no parece una clave de API de Claude: debe empezar por sk-ant-api03- (créala en platform.claude.com → API Keys)"))
+		return
+	}
+	if code, err := a.verifyClaudeKey(r, k); code == 400 {
+		writeErr(w, 400, err)
+		return
+	}
+	enc, err := a.sealer.Seal([]byte(k))
+	if err != nil {
+		storeErr(w, err)
+		return
+	}
+	if err := a.store.SetSetting(r.Context(), SettingAnthropicKey, enc); err != nil {
+		storeErr(w, err)
+		return
+	}
+	a.getSettings(w, r)
+}
+
+func (a *API) deleteSetting(w http.ResponseWriter, r *http.Request) {
+	if r.PathValue("key") != SettingAnthropicKey {
+		writeErr(w, 404, ErrNotFound)
+		return
+	}
+	a.store.DeleteSetting(r.Context(), SettingAnthropicKey)
+	a.getSettings(w, r)
+}
+
+func (a *API) verifySettings(w http.ResponseWriter, r *http.Request) {
+	enc, _, err := a.store.GetSetting(r.Context(), SettingAnthropicKey)
+	if err != nil {
+		writeErr(w, 400, errors.New("no hay clave de Claude guardada"))
+		return
+	}
+	plain, err := a.sealer.Open(enc)
+	if err != nil {
+		storeErr(w, err)
+		return
+	}
+	if code, err := a.verifyClaudeKey(r, string(plain)); err != nil {
+		writeErr(w, code, err)
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// ---------- operadores ----------
+
+func (a *API) listTenants(w http.ResponseWriter, r *http.Request) {
+	ts, err := a.store.ListTenants(r.Context())
+	if err != nil {
+		storeErr(w, err)
+		return
+	}
+	if ts == nil {
+		ts = []TenantSummary{}
+	}
+	writeJSON(w, 200, ts)
+}
 
 func (a *API) createTenant(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Name  string          `json:"name"`
+		Kind  string          `json:"kind"`
 		Brand json.RawMessage `json:"brand"`
 	}
 	if !decode(w, r, &in) {
 		return
 	}
-	if in.Name == "" {
-		writeErr(w, 400, errors.New("name es obligatorio"))
+	if strings.TrimSpace(in.Name) == "" {
+		writeErr(w, 400, errors.New("el nombre es obligatorio"))
 		return
 	}
-	t, err := a.store.CreateTenant(r.Context(), in.Name, in.Brand)
+	kind, err := tenantKind(in.Kind)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	t, err := a.store.CreateTenant(r.Context(), strings.TrimSpace(in.Name), kind, in.Brand)
 	if err != nil {
 		storeErr(w, err)
 		return
 	}
 	writeJSON(w, 201, t)
+}
+
+func (a *API) updateTenant(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Name  string          `json:"name"`
+		Kind  string          `json:"kind"`
+		Brand json.RawMessage `json:"brand"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	if strings.TrimSpace(in.Name) == "" {
+		writeErr(w, 400, errors.New("el nombre es obligatorio"))
+		return
+	}
+	kind, err := tenantKind(in.Kind)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	if len(in.Brand) == 0 {
+		in.Brand = json.RawMessage(`{}`)
+	}
+	if err := a.store.UpdateTenant(r.Context(), r.PathValue("id"), strings.TrimSpace(in.Name), kind, in.Brand); err != nil {
+		storeErr(w, err)
+		return
+	}
+	a.getTenant(w, r)
 }
 
 func (a *API) getTenant(w http.ResponseWriter, r *http.Request) {
@@ -118,7 +302,15 @@ func (a *API) getTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	lics, _ := a.store.Licenses(ctx, t.ID)
 	accts, _ := a.store.AdAccounts(ctx, t.ID)
-	writeJSON(w, 200, map[string]any{"tenant": t, "licenses": lics, "ad_accounts": accts})
+	var ap json.RawMessage
+	a.store.db.QueryRow(ctx, `SELECT autopilot FROM tenants WHERE id=$1`, t.ID).Scan(&ap)
+	if lics == nil {
+		lics = []License{}
+	}
+	if accts == nil {
+		accts = []AdAccount{}
+	}
+	writeJSON(w, 200, map[string]any{"tenant": t, "licenses": lics, "ad_accounts": accts, "autopilot": ap})
 }
 
 func (a *API) addLicense(w http.ResponseWriter, r *http.Request) {
@@ -131,15 +323,15 @@ func (a *API) addLicense(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
-	if in.Jurisdiction == "" || in.LicenseNumber == "" {
-		writeErr(w, 400, errors.New("jurisdiction y license_number son obligatorios"))
+	if strings.TrimSpace(in.Jurisdiction) == "" || strings.TrimSpace(in.LicenseNumber) == "" {
+		writeErr(w, 400, errors.New("jurisdicción y número de licencia son obligatorios"))
 		return
 	}
 	if _, err := a.store.GetTenant(r.Context(), r.PathValue("id")); err != nil {
 		storeErr(w, err)
 		return
 	}
-	l := &License{TenantID: r.PathValue("id"), Jurisdiction: strings.ToUpper(in.Jurisdiction), Regulator: in.Regulator, LicenseNumber: in.LicenseNumber, ExpiresAt: in.ExpiresAt}
+	l := &License{TenantID: r.PathValue("id"), Jurisdiction: strings.ToUpper(strings.TrimSpace(in.Jurisdiction)), Regulator: in.Regulator, LicenseNumber: in.LicenseNumber, ExpiresAt: in.ExpiresAt}
 	if err := a.store.AddLicense(r.Context(), l); err != nil {
 		storeErr(w, err)
 		return
@@ -147,10 +339,18 @@ func (a *API) addLicense(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, l)
 }
 
+func (a *API) deleteLicense(w http.ResponseWriter, r *http.Request) {
+	if err := a.store.DeleteLicense(r.Context(), r.PathValue("id"), r.PathValue("lid")); err != nil {
+		storeErr(w, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
 func (a *API) putAdAccount(w http.ResponseWriter, r *http.Request) {
 	platform := r.PathValue("platform")
 	if platform != "meta" && platform != "google" {
-		writeErr(w, 400, errors.New("platform debe ser meta o google"))
+		writeErr(w, 400, errors.New("la plataforma debe ser meta o google"))
 		return
 	}
 	var in struct {
@@ -162,31 +362,127 @@ func (a *API) putAdAccount(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
-	if in.ExternalID == "" || len(in.Credentials) == 0 {
-		writeErr(w, 400, errors.New("external_id y credentials son obligatorios"))
-		return
-	}
-	if _, err := a.store.GetTenant(r.Context(), r.PathValue("id")); err != nil {
+	ctx := r.Context()
+	tenantID := r.PathValue("id")
+	if _, err := a.store.GetTenant(ctx, tenantID); err != nil {
 		storeErr(w, err)
 		return
 	}
-	sealed, err := a.sealer.Seal(in.Credentials)
-	if err != nil {
-		storeErr(w, err)
+	if strings.TrimSpace(in.ExternalID) == "" {
+		writeErr(w, 400, errors.New("el ID de la cuenta publicitaria es obligatorio"))
 		return
 	}
-	for i := range in.CertifiedCountries {
-		in.CertifiedCountries[i] = strings.ToUpper(in.CertifiedCountries[i])
+	var sealed []byte
+	hasCreds := len(in.Credentials) > 0 && string(in.Credentials) != "null" && string(in.Credentials) != "{}"
+	if hasCreds {
+		var err error
+		if sealed, err = a.sealer.Seal(in.Credentials); err != nil {
+			storeErr(w, err)
+			return
+		}
+	} else {
+		// Editar sin volver a pegar las credenciales: se conservan las guardadas.
+		accts, _ := a.store.AdAccounts(ctx, tenantID)
+		for _, ac := range accts {
+			if ac.Platform == platform {
+				sealed = ac.CredentialsEnc
+			}
+		}
+		if sealed == nil {
+			writeErr(w, 400, errors.New("faltan las credenciales de la cuenta"))
+			return
+		}
 	}
-	if in.CertifiedCountries == nil {
-		in.CertifiedCountries = []string{}
+	countries := []string{}
+	for _, c := range in.CertifiedCountries {
+		if c = strings.ToUpper(strings.TrimSpace(c)); c != "" {
+			countries = append(countries, c)
+		}
 	}
-	acct := &AdAccount{TenantID: r.PathValue("id"), Platform: platform, ExternalID: in.ExternalID, Config: in.Config, CredentialsEnc: sealed, CertifiedCountries: in.CertifiedCountries}
-	if err := a.store.UpsertAdAccount(r.Context(), acct); err != nil {
+	acct := &AdAccount{TenantID: tenantID, Platform: platform, ExternalID: strings.TrimSpace(in.ExternalID), Config: in.Config, CredentialsEnc: sealed, CertifiedCountries: countries}
+	if err := a.store.UpsertAdAccount(ctx, acct); err != nil {
 		storeErr(w, err)
 		return
 	}
 	writeJSON(w, 200, acct)
+}
+
+func (a *API) deleteAdAccount(w http.ResponseWriter, r *http.Request) {
+	if err := a.store.DeleteAdAccount(r.Context(), r.PathValue("id"), r.PathValue("platform")); err != nil {
+		storeErr(w, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (a *API) putAutopilot(w http.ResponseWriter, r *http.Request) {
+	var cfg AutopilotConfig
+	if !decode(w, r, &cfg) {
+		return
+	}
+	if cfg.Enabled {
+		if err := cfg.Validate(); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+	}
+	b, _ := json.Marshal(cfg)
+	tag, err := a.store.db.Exec(r.Context(), `UPDATE tenants SET autopilot=$2 WHERE id=$1`, r.PathValue("id"), b)
+	if err != nil {
+		storeErr(w, err)
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		storeErr(w, ErrNotFound)
+		return
+	}
+	writeJSON(w, 200, cfg)
+}
+
+var safeName = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+// uploadAsset guarda logos, fondos o música de la marca en MEDIA_DIR/assets/<tenant>/.
+func (a *API) uploadAsset(w http.ResponseWriter, r *http.Request) {
+	tenantID := r.PathValue("id")
+	if _, err := a.store.GetTenant(r.Context(), tenantID); err != nil {
+		storeErr(w, err)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 100<<20)
+	file, hdr, err := r.FormFile("file")
+	if err != nil {
+		writeErr(w, 400, fmt.Errorf("archivo inválido: %w", err))
+		return
+	}
+	defer file.Close()
+	ext := strings.ToLower(filepath.Ext(hdr.Filename))
+	allowed := map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".webp": true, ".mp4": true, ".mov": true, ".mp3": true, ".wav": true, ".m4a": true}
+	if !allowed[ext] {
+		writeErr(w, 400, errors.New("formato no permitido (png, jpg, webp, mp4, mov, mp3, wav, m4a)"))
+		return
+	}
+	dir := filepath.Join(a.mediaDir, "assets", tenantID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		storeErr(w, err)
+		return
+	}
+	base := safeName.ReplaceAllString(strings.TrimSuffix(hdr.Filename, filepath.Ext(hdr.Filename)), "-")
+	name := fmt.Sprintf("%s-%d%s", strings.Trim(base, "-."), time.Now().UnixNano()%1e6, ext)
+	dst, err := os.Create(filepath.Join(dir, name))
+	if err != nil {
+		storeErr(w, err)
+		return
+	}
+	defer dst.Close()
+	if _, err := io.Copy(dst, file); err != nil {
+		storeErr(w, err)
+		return
+	}
+	writeJSON(w, 201, map[string]string{
+		"path":     filepath.Join(a.mediaDir, "assets", tenantID, name), // ruta absoluta para los conectores
+		"relative": filepath.Join(tenantID, name),                       // relativa a assets/ para el renderer
+		"url":      "/media/assets/" + tenantID + "/" + name,
+	})
 }
 
 // ---------- campañas ----------
@@ -212,30 +508,30 @@ func (a *API) createCampaign(w http.ResponseWriter, r *http.Request) {
 	}
 	var problems []string
 	if in.TenantID == "" {
-		problems = append(problems, "tenant_id")
+		problems = append(problems, "operador")
 	}
-	if in.Name == "" {
-		problems = append(problems, "name")
+	if strings.TrimSpace(in.Name) == "" {
+		problems = append(problems, "nombre")
 	}
-	if len(in.Brief) == 0 {
+	if len(in.Brief) == 0 || string(in.Brief) == `""` {
 		problems = append(problems, "brief")
 	}
 	if len(in.Countries) == 0 {
-		problems = append(problems, "countries")
+		problems = append(problems, "países")
 	}
-	if u, err := url.Parse(in.LandingURL); err != nil || u.Scheme != "https" {
-		problems = append(problems, "landing_url (https)")
+	if u, err := url.Parse(in.LandingURL); err != nil || u.Scheme != "https" || u.Host == "" {
+		problems = append(problems, "URL de destino (https://…)")
 	}
 	if in.DailyBudget <= 0 {
-		problems = append(problems, "daily_budget")
+		problems = append(problems, "presupuesto diario")
 	}
 	for _, p := range in.Platforms {
 		if p != "meta" && p != "google" {
-			problems = append(problems, "platforms (meta|google)")
+			problems = append(problems, "plataformas (meta|google)")
 		}
 	}
 	if len(problems) > 0 {
-		writeErr(w, 400, fmt.Errorf("campos inválidos u obligatorios: %s", strings.Join(problems, ", ")))
+		writeErr(w, 400, fmt.Errorf("revisa: %s", strings.Join(problems, ", ")))
 		return
 	}
 	if len(in.Platforms) == 0 {
@@ -255,14 +551,14 @@ func (a *API) createCampaign(w http.ResponseWriter, r *http.Request) {
 		in.AgeMin = 18
 	}
 	for i := range in.Countries {
-		in.Countries[i] = strings.ToUpper(in.Countries[i])
+		in.Countries[i] = strings.ToUpper(strings.TrimSpace(in.Countries[i]))
 	}
 	if _, err := a.store.GetTenant(r.Context(), in.TenantID); err != nil {
 		storeErr(w, err)
 		return
 	}
 	c := &Campaign{
-		TenantID: in.TenantID, Name: in.Name, Brief: in.Brief, Countries: in.Countries, Platforms: in.Platforms,
+		TenantID: in.TenantID, Name: strings.TrimSpace(in.Name), Brief: in.Brief, Countries: in.Countries, Platforms: in.Platforms,
 		Language: in.Language, LandingURL: in.LandingURL, DailyBudgetCents: int64(in.DailyBudget*100 + 0.5), Currency: strings.ToUpper(in.Currency),
 		Variants: in.Variants, AgeMin: in.AgeMin, AutoPublish: in.AutoPublish, ActivateOnPublish: in.ActivateOnPublish,
 	}
@@ -274,15 +570,13 @@ func (a *API) createCampaign(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) listCampaigns(w http.ResponseWriter, r *http.Request) {
-	tid := r.URL.Query().Get("tenant_id")
-	if tid == "" {
-		writeErr(w, 400, errors.New("tenant_id es obligatorio"))
-		return
-	}
-	cs, err := a.store.ListCampaigns(r.Context(), tid)
+	cs, err := a.store.ListAllCampaigns(r.Context(), r.URL.Query().Get("tenant_id"))
 	if err != nil {
 		storeErr(w, err)
 		return
+	}
+	if cs == nil {
+		cs = []CampaignRow{}
 	}
 	writeJSON(w, 200, cs)
 }
@@ -297,7 +591,19 @@ func (a *API) getCampaign(w http.ResponseWriter, r *http.Request) {
 	crs, _ := a.store.Creatives(ctx, c.ID)
 	pubs, _ := a.store.Publications(ctx, c.ID)
 	evs, _ := a.store.Events(ctx, c.ID)
-	writeJSON(w, 200, map[string]any{"campaign": c, "creatives": crs, "publications": pubs, "events": evs})
+	t, _ := a.store.GetTenant(ctx, c.TenantID)
+	var source string
+	a.store.db.QueryRow(ctx, `SELECT source FROM campaigns WHERE id=$1`, c.ID).Scan(&source)
+	if crs == nil {
+		crs = []Creative{}
+	}
+	if pubs == nil {
+		pubs = []Publication{}
+	}
+	if evs == nil {
+		evs = []Event{}
+	}
+	writeJSON(w, 200, map[string]any{"campaign": c, "tenant": t, "source": source, "creatives": crs, "publications": pubs, "events": evs})
 }
 
 // approveCampaign: un humano revisó los videos y autoriza publicar.
@@ -308,65 +614,59 @@ func (a *API) approveCampaign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
-		writeErr(w, 409, errors.New("la campaña no está en estado review"))
+		writeErr(w, 409, errors.New("la campaña no está esperando revisión"))
 		return
 	}
 	a.store.LogEvent(r.Context(), r.PathValue("id"), "approved_by_human", nil)
 	writeJSON(w, 200, map[string]string{"status": "approved"})
 }
 
+// retryCampaign vuelve a encolar una campaña fallida o rechazada, solo si no publicó nada.
+func (a *API) retryCampaign(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	pubs, _ := a.store.Publications(ctx, id)
+	if len(pubs) > 0 {
+		writeErr(w, 409, errors.New("la campaña ya publicó anuncios; crea una nueva para no duplicarlos"))
+		return
+	}
+	tag, err := a.store.db.Exec(ctx, `UPDATE campaigns SET status='queued', error='', updated_at=now() WHERE id=$1 AND status IN ('failed','rejected')`, id)
+	if err != nil {
+		storeErr(w, err)
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		writeErr(w, 409, errors.New("solo se pueden reintentar campañas fallidas o rechazadas"))
+		return
+	}
+	a.store.LogEvent(ctx, id, "retried", nil)
+	writeJSON(w, 200, map[string]string{"status": "queued"})
+}
+
 // setAdsStatus activa o pausa todos los anuncios de la campaña en todas las plataformas.
 func (a *API) setAdsStatus(status string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		c, err := a.store.GetCampaign(ctx, r.PathValue("id"))
+		c, err := a.store.GetCampaign(r.Context(), r.PathValue("id"))
 		if err != nil {
 			storeErr(w, err)
 			return
 		}
 		if c.Status != "live" {
-			writeErr(w, 409, errors.New("la campaña no está publicada"))
+			writeErr(w, 409, errors.New("la campaña todavía no está publicada"))
 			return
 		}
-		pubs, _ := a.store.Publications(ctx, c.ID)
-		accts, _ := a.store.AdAccounts(ctx, c.TenantID)
-		results := map[string]string{}
-		for _, acct := range accts {
-			url, ok := a.svc.Ads[acct.Platform]
-			if !ok {
-				continue
-			}
-			var refs []AdRef
-			var ids []string
-			for _, p := range pubs {
-				if p.Platform == acct.Platform && p.CreativeID != nil {
-					var ext map[string]string
-					json.Unmarshal(p.ExternalIDs, &ext)
-					refs = append(refs, AdRef{CreativeID: *p.CreativeID, ExternalIDs: ext})
-					ids = append(ids, p.ID)
-				}
-			}
-			if len(refs) == 0 {
-				continue
-			}
-			creds, err := a.sealer.Open(acct.CredentialsEnc)
-			if err != nil {
-				results[acct.Platform] = "error: credenciales"
-				continue
-			}
-			err = a.svc.post(ctx, url+"/v1/status", 2*time.Minute, StatusRequest{
-				Credentials: creds, Account: AccountRef{ExternalID: acct.ExternalID, Config: acct.Config}, Ads: refs, Status: status,
-			}, nil)
-			if err != nil {
-				results[acct.Platform] = "error: " + err.Error()
-				continue
-			}
-			for _, id := range ids {
-				a.store.UpdatePublication(ctx, id, strings.ToLower(status), nil)
-			}
-			results[acct.Platform] = strings.ToLower(status)
-		}
-		a.store.LogEvent(ctx, c.ID, "status_"+strings.ToLower(status), results)
-		writeJSON(w, 200, results)
+		writeJSON(w, 200, a.ctl.SetStatus(r.Context(), c, status))
 	}
+}
+
+// tenantKind: "operator" = casino que capta jugadores (B2C, exige licencia);
+// "b2b" = proveedor de software/servicios para casinos (sin licencia de juego).
+func tenantKind(k string) (string, error) {
+	switch strings.TrimSpace(k) {
+	case "", "operator":
+		return "operator", nil
+	case "b2b":
+		return "b2b", nil
+	}
+	return "", errors.New("tipo inválido: operator o b2b")
 }

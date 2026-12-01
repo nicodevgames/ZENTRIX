@@ -85,6 +85,8 @@ type Creative struct {
 }
 
 type CheckRequest struct {
+	// "operator" (casino B2C, por defecto) o "b2b" (proveedor de herramientas para casinos).
+	Kind      string     `json:"kind"`
 	Tenant    TenantInfo `json:"tenant"`
 	Countries []string   `json:"countries"`
 	Platforms []string   `json:"platforms"`
@@ -135,6 +137,20 @@ func (rs *RuleSet) Check(req CheckRequest, now time.Time) CheckResponse {
 	}
 	warn := func(code, field, msg string) {
 		resp.Violations = append(resp.Violations, Violation{Code: code, Severity: "warn", Field: field, Message: msg})
+	}
+
+	// B2B: el anuncio va dirigido a empresas (software/servicios para casinos), no es
+	// publicidad de juego al público: no aplican licencias, certificaciones ni avisos de juego.
+	if req.Kind == "b2b" {
+		if len(req.Countries) == 0 {
+			block("NO_COUNTRIES", "countries", "debe indicar al menos un país de destino")
+		}
+		if len(req.Platforms) == 0 {
+			block("NO_PLATFORMS", "platforms", "debe indicar al menos una plataforma")
+		}
+		resp.Approved = len(resp.Violations) == 0
+		resp.RequiredAgeMin = 18
+		return resp
 	}
 
 	if len(req.Countries) == 0 {

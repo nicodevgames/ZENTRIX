@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -83,6 +84,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 type Tenant struct {
 	ID        string          `json:"id"`
 	Name      string          `json:"name"`
+	Kind      string          `json:"kind"` // operator | b2b
 	Brand     json.RawMessage `json:"brand"`
 	CreatedAt time.Time       `json:"created_at"`
 }
@@ -150,18 +152,18 @@ type Publication struct {
 
 // ---------- tenants ----------
 
-func (s *Store) CreateTenant(ctx context.Context, name string, brand json.RawMessage) (*Tenant, error) {
+func (s *Store) CreateTenant(ctx context.Context, name, kind string, brand json.RawMessage) (*Tenant, error) {
 	if len(brand) == 0 {
 		brand = json.RawMessage(`{}`)
 	}
-	t := &Tenant{Name: name, Brand: brand}
-	err := s.db.QueryRow(ctx, `INSERT INTO tenants(name, brand) VALUES ($1,$2) RETURNING id, created_at`, name, brand).Scan(&t.ID, &t.CreatedAt)
+	t := &Tenant{Name: name, Kind: kind, Brand: brand}
+	err := s.db.QueryRow(ctx, `INSERT INTO tenants(name, kind, brand) VALUES ($1,$2,$3) RETURNING id, created_at`, name, kind, brand).Scan(&t.ID, &t.CreatedAt)
 	return t, err
 }
 
 func (s *Store) GetTenant(ctx context.Context, id string) (*Tenant, error) {
 	t := &Tenant{}
-	err := s.db.QueryRow(ctx, `SELECT id, name, brand, created_at FROM tenants WHERE id=$1`, id).Scan(&t.ID, &t.Name, &t.Brand, &t.CreatedAt)
+	err := s.db.QueryRow(ctx, `SELECT id, name, kind, brand, created_at FROM tenants WHERE id=$1`, id).Scan(&t.ID, &t.Name, &t.Kind, &t.Brand, &t.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -368,4 +370,160 @@ func (s *Store) Events(ctx context.Context, campaignID string) ([]Event, error) 
 		err := r.Scan(&e.Kind, &e.Data, &e.CreatedAt)
 		return e, err
 	})
+}
+
+// ---------- ajustes ----------
+
+func (s *Store) SetSetting(ctx context.Context, key string, enc []byte) error {
+	_, err := s.db.Exec(ctx, `INSERT INTO settings(key, value_enc) VALUES ($1,$2)
+		ON CONFLICT (key) DO UPDATE SET value_enc=EXCLUDED.value_enc, updated_at=now()`, key, enc)
+	return err
+}
+
+func (s *Store) DeleteSetting(ctx context.Context, key string) error {
+	_, err := s.db.Exec(ctx, `DELETE FROM settings WHERE key=$1`, key)
+	return err
+}
+
+func (s *Store) GetSetting(ctx context.Context, key string) ([]byte, time.Time, error) {
+	var b []byte
+	var t time.Time
+	err := s.db.QueryRow(ctx, `SELECT value_enc, updated_at FROM settings WHERE key=$1`, key).Scan(&b, &t)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, t, ErrNotFound
+	}
+	return b, t, err
+}
+
+// ---------- operadores (extra) ----------
+
+type TenantSummary struct {
+	Tenant
+	Licenses  int  `json:"licenses"`
+	Accounts  int  `json:"ad_accounts"`
+	Campaigns int  `json:"campaigns"`
+	Autopilot bool `json:"autopilot"`
+}
+
+func (s *Store) ListTenants(ctx context.Context) ([]TenantSummary, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT t.id, t.name, t.kind, t.brand, t.created_at,
+			(SELECT count(*) FROM licenses l WHERE l.tenant_id=t.id),
+			(SELECT count(*) FROM ad_accounts a WHERE a.tenant_id=t.id),
+			(SELECT count(*) FROM campaigns c WHERE c.tenant_id=t.id),
+			COALESCE(t.autopilot->>'enabled','false') = 'true'
+		FROM tenants t ORDER BY t.created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (TenantSummary, error) {
+		var t TenantSummary
+		err := r.Scan(&t.ID, &t.Name, &t.Kind, &t.Brand, &t.CreatedAt, &t.Licenses, &t.Accounts, &t.Campaigns, &t.Autopilot)
+		return t, err
+	})
+}
+
+func (s *Store) UpdateTenant(ctx context.Context, id, name, kind string, brand json.RawMessage) error {
+	tag, err := s.db.Exec(ctx, `UPDATE tenants SET name=$2, kind=$3, brand=$4 WHERE id=$1`, id, name, kind, brand)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (s *Store) DeleteLicense(ctx context.Context, tenantID, id string) error {
+	tag, err := s.db.Exec(ctx, `DELETE FROM licenses WHERE id=$1 AND tenant_id=$2`, id, tenantID)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (s *Store) DeleteAdAccount(ctx context.Context, tenantID, platform string) error {
+	tag, err := s.db.Exec(ctx, `DELETE FROM ad_accounts WHERE tenant_id=$1 AND platform=$2`, tenantID, platform)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+// ListAllCampaigns: todas las campañas (opcionalmente de un operador) con el nombre del operador.
+type CampaignRow struct {
+	*Campaign
+	TenantName string `json:"tenant_name"`
+}
+
+func (s *Store) ListAllCampaigns(ctx context.Context, tenantID string) ([]CampaignRow, error) {
+	q := `SELECT ` + prefixed("c", campaignCols) + `, t.name FROM campaigns c JOIN tenants t ON t.id=c.tenant_id`
+	args := []any{}
+	if tenantID != "" {
+		q += ` WHERE c.tenant_id=$1`
+		args = append(args, tenantID)
+	}
+	rows, err := s.db.Query(ctx, q+` ORDER BY c.created_at DESC LIMIT 500`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CampaignRow
+	for rows.Next() {
+		c := &Campaign{}
+		var tn string
+		if err := rows.Scan(&c.ID, &c.TenantID, &c.Name, &c.Brief, &c.Countries, &c.Platforms, &c.Language, &c.LandingURL,
+			&c.DailyBudgetCents, &c.Currency, &c.Variants, &c.AgeMin, &c.AutoPublish, &c.ActivateOnPublish, &c.Status, &c.Error,
+			&c.CreatedAt, &c.UpdatedAt, &tn); err != nil {
+			return nil, err
+		}
+		out = append(out, CampaignRow{c, tn})
+	}
+	return out, rows.Err()
+}
+
+func prefixed(alias, cols string) string {
+	parts := strings.Split(cols, ",")
+	for i, p := range parts {
+		parts[i] = alias + "." + strings.TrimSpace(p)
+	}
+	return strings.Join(parts, ", ")
+}
+
+type Overview struct {
+	Tenants     int            `json:"tenants"`
+	Campaigns   int            `json:"campaigns"`
+	ByStatus    map[string]int `json:"by_status"`
+	Creatives   int            `json:"creatives"`
+	ActiveAds   int            `json:"active_ads"`
+	Impressions int64          `json:"impressions"`
+	Clicks      int64          `json:"clicks"`
+	SpendMicros int64          `json:"spend_micros"`
+	Conversions float64        `json:"conversions"`
+}
+
+func (s *Store) Overview(ctx context.Context) (*Overview, error) {
+	o := &Overview{ByStatus: map[string]int{}}
+	if err := s.db.QueryRow(ctx, `SELECT (SELECT count(*) FROM tenants), (SELECT count(*) FROM campaigns),
+		(SELECT count(*) FROM creatives WHERE approved), (SELECT count(*) FROM publications WHERE creative_id IS NOT NULL AND status='active')`).
+		Scan(&o.Tenants, &o.Campaigns, &o.Creatives, &o.ActiveAds); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRow(ctx, `SELECT COALESCE(sum((metrics->>'impressions')::bigint),0), COALESCE(sum((metrics->>'clicks')::bigint),0),
+		COALESCE(sum((metrics->>'spend_micros')::bigint),0), COALESCE(sum((metrics->>'conversions')::float8),0)
+		FROM publications WHERE creative_id IS NOT NULL AND metrics ? 'impressions'`).
+		Scan(&o.Impressions, &o.Clicks, &o.SpendMicros, &o.Conversions); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(ctx, `SELECT status, count(*) FROM campaigns GROUP BY status`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var st string
+		var n int
+		if err := rows.Scan(&st, &n); err != nil {
+			return nil, err
+		}
+		o.ByStatus[st] = n
+	}
+	return o, rows.Err()
 }

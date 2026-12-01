@@ -1,0 +1,1288 @@
+/* ZENTRIX · panel web (sin dependencias) */
+"use strict";
+
+// ───────────────────────── utilidades ─────────────────────────
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} },
+  del(k) { try { localStorage.removeItem(k); } catch {} },
+};
+
+class Raw { constructor(s) { this.s = s; } toString() { return this.s; } }
+const raw = (s) => new Raw(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const out = (v) => (v instanceof Raw ? v.s : Array.isArray(v) ? v.map(out).join("") : v === false || v == null ? "" : esc(v));
+function html(strings, ...vals) {
+  let r = "";
+  strings.forEach((s, i) => { r += s; if (i < vals.length) r += out(vals[i]); });
+  return raw(r);
+}
+
+const nf = new Intl.NumberFormat("es");
+const num = (n) => nf.format(Math.round(n || 0));
+const compact = (n) => new Intl.NumberFormat("es", { notation: "compact", maximumFractionDigits: 1 }).format(n || 0);
+const pct = (a, b) => (b ? ((a / b) * 100).toFixed(2).replace(".", ",") + " %" : "—");
+const money = (cents, cur) => {
+  try { return new Intl.NumberFormat("es", { style: "currency", currency: cur || "USD", maximumFractionDigits: 2 }).format((cents || 0) / 100); }
+  catch { return `${((cents || 0) / 100).toFixed(2)} ${cur}`; }
+};
+function ago(d) {
+  const s = (Date.now() - new Date(d).getTime()) / 1000;
+  if (s < 45) return "hace un momento";
+  if (s < 3600) return `hace ${Math.round(s / 60)} min`;
+  if (s < 86400) return `hace ${Math.round(s / 3600)} h`;
+  if (s < 86400 * 30) return `hace ${Math.round(s / 86400)} d`;
+  return new Date(d).toLocaleDateString("es", { day: "numeric", month: "short", year: "numeric" });
+}
+const fullDate = (d) => new Date(d).toLocaleString("es", { dateStyle: "medium", timeStyle: "short" });
+const initials = (n) => (n || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
+const mediaURL = (p) => (p ? "/media/" + p.replace(/^.*?\/(videos|assets)\//, "$1/") + "?key=" + encodeURIComponent(S.key) : "");
+const assetURL = (u) => (u ? u + (u.includes("?") ? "&" : "?") + "key=" + encodeURIComponent(S.key) : "");
+
+// ───────────────────────── iconos ─────────────────────────
+const P = {
+  dash: '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
+  mega: '<path d="m3 11 18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/>',
+  building: '<path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4M10 10h4M10 14h4M10 18h4"/>',
+  zap: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
+  gear: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  x: '<path d="M18 6 6 18M6 6l12 12"/>',
+  alert: '<circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/>',
+  info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>',
+  eye: '<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
+  click: '<path d="m9 9 5 12 1.8-5.2L21 14Z"/><path d="M7.2 2.2 8 5.1M5.1 8l-2.9-.8M14 4.1 12 6M6 12l-1.9 2"/>',
+  dollar: '<path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/>',
+  percent: '<path d="M19 5 5 19"/><circle cx="6.5" cy="6.5" r="2.5"/><circle cx="17.5" cy="17.5" r="2.5"/>',
+  play: '<polygon points="7 4 20 12 7 20 7 4"/>',
+  pause: '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
+  refresh: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+  spark: '<path d="M12 3l1.9 5.8L20 11l-6.1 2.1L12 19l-1.9-5.9L4 11l6.1-2.2Z"/><path d="M19 3v4M21 5h-4"/>',
+  shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
+  film: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18M3 7.5h4M3 12h18M3 16.5h4M17 3v18M17 7.5h4M17 16.5h4"/>',
+  send: '<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>',
+  trend: '<path d="M22 7 13.5 15.5 8.5 10.5 2 17"/><path d="M16 7h6v6"/>',
+  key: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/>',
+  upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
+  logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/>',
+  moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2m-7.07-14.07 1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
+  right: '<path d="M5 12h14M12 5l7 7-7 7"/>',
+  chev: '<path d="m9 18 6-6-6-6"/>',
+  trash: '<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+  brief: '<rect width="20" height="14" x="2" y="7" rx="2"/><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/>',
+  dice: '<rect width="18" height="18" x="3" y="3" rx="3"/><circle cx="8" cy="8" r="1.3" fill="currentColor"/><circle cx="16" cy="16" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="16" cy="8" r="1.3" fill="currentColor"/><circle cx="8" cy="16" r="1.3" fill="currentColor"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+  palette: '<circle cx="13.5" cy="6.5" r=".8" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".8" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".8" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".8" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.65-.75 1.65-1.69 0-.44-.18-.84-.44-1.13-.29-.29-.44-.65-.44-1.13a1.64 1.64 0 0 1 1.67-1.67h2c3.05 0 5.55-2.5 5.55-5.55C21.97 6.01 17.46 2 12 2z"/>',
+  license: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="m9 15 2 2 4-4"/>',
+  clock: '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
+  image: '<rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>',
+  music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+  ext: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  wand: '<path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72Z"/><path d="m14 7 3 3M5 6v4M19 14v4M10 2v2M7 8H3M21 16h-4M11 3H9"/>',
+  meta: '<path d="M6.5 7C4 7 2 9.6 2 12.4 2 15 3.6 17 5.9 17c2 0 3.4-1.6 5.4-5 1.9-3.2 3.3-5 5.6-5C19.6 7 22 9.6 22 12.4 22 15 20.4 17 18.1 17c-2 0-3.4-1.6-5.4-5C10.8 8.8 9 7 6.5 7Z"/>',
+};
+const ic = (name, cls = "") => raw(`<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${P[name] || ""}</svg>`);
+const googleG = raw('<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#4285F4" d="M22.6 12.2c0-.8-.1-1.5-.2-2.2H12v4.2h5.9a5 5 0 0 1-2.2 3.3v2.7h3.6c2.1-1.9 3.3-4.8 3.3-8Z"/><path fill="#34A853" d="M12 23c3 0 5.5-1 7.3-2.7l-3.6-2.8c-1 .7-2.2 1.1-3.7 1.1-2.9 0-5.3-1.9-6.2-4.5H2.1v2.9A11 11 0 0 0 12 23Z"/><path fill="#FBBC05" d="M5.8 14.1a6.6 6.6 0 0 1 0-4.2V7H2.1a11 11 0 0 0 0 10l3.7-2.9Z"/><path fill="#EA4335" d="M12 5.4c1.6 0 3.1.6 4.2 1.7l3.2-3.2A11 11 0 0 0 2.1 7l3.7 2.9C6.7 7.3 9.1 5.4 12 5.4Z"/></svg>');
+
+// ───────────────────────── estado y API ─────────────────────────
+const S = { key: store.get("zx-key") || "", timer: null, me: null, tenants: null };
+
+async function api(method, path, body) {
+  const isForm = body instanceof FormData;
+  const res = await fetch(path, {
+    method,
+    headers: { "X-API-Key": S.key, ...(body && !isForm ? { "Content-Type": "application/json" } : {}) },
+    body: isForm ? body : body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  if (res.status === 401 && path !== "/v1/overview") { logout(); throw new Error("La sesión expiró"); }
+  const txt = await res.text();
+  let data = null;
+  try { data = txt ? JSON.parse(txt) : null; } catch { data = txt; }
+  if (!res.ok) throw new Error((data && data.error) || `Error ${res.status}`);
+  return data;
+}
+const GET = (p) => api("GET", p);
+
+function toast(msg, kind = "ok") {
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.innerHTML = out(html`${ic(kind === "ok" ? "check" : kind === "bad" ? "alert" : "info")}<div>${msg}</div>`);
+  const box = $("#toasts");
+  while (box.children.length >= 3) box.firstElementChild.remove();
+  box.appendChild(el);
+  setTimeout(() => { el.classList.add("out"); setTimeout(() => el.remove(), 250); }, kind === "bad" ? 6500 : 3500);
+}
+
+async function busy(btn, fn) {
+  if (!btn) return fn();
+  const prev = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spin"></span>' + (btn.dataset.busy ? esc(btn.dataset.busy) : "");
+  try { return await fn(); } finally { if (btn.isConnected) { btn.disabled = false; btn.innerHTML = prev; } }
+}
+
+// ───────────────────────── catálogos ─────────────────────────
+const COUNTRIES = { MX: "México", CO: "Colombia", PE: "Perú", AR: "Argentina", BR: "Brasil", CL: "Chile", EC: "Ecuador", ES: "España", GB: "Reino Unido", US: "Estados Unidos", "CA-ON": "Ontario", "US-NJ": "New Jersey" };
+const CURRENCIES = ["USD", "MXN", "COP", "PEN", "ARS", "BRL", "CLP", "EUR", "GBP"];
+const LANGS = { es: "Español", en: "Inglés", pt: "Portugués" };
+const STATUS = {
+  queued: ["En cola", "", "Esperando turno"],
+  generating: ["Escribiendo guiones", "info", "La IA está creando las variantes"],
+  rendering: ["Creando videos", "info", "Renderizando 9:16, 1:1 y 16:9"],
+  review: ["Esperando revisión", "warn", "Revisa los videos y aprueba"],
+  approved: ["Aprobada", "info", "En cola para publicar"],
+  publishing: ["Publicando", "info", "Subiendo a Meta y Google"],
+  live: ["Publicada", "ok", "Anuncios creados en las plataformas"],
+  rejected: ["Bloqueada", "bad", "No pasó la revisión"],
+  failed: ["Error", "bad", "Algo falló"],
+};
+const IN_PROGRESS = new Set(["queued", "generating", "rendering", "approved", "publishing"]);
+const pill = (status) => {
+  const [l, c] = STATUS[status] || [status, ""];
+  return html`<span class="pill ${c} ${IN_PROGRESS.has(status) || status === "live" ? "live" : ""}"><span class="dot"></span>${l}</span>`;
+};
+const kindPill = (k) => (k === "b2b" ? html`<span class="pill violet">${ic("brief")} B2B</span>` : html`<span class="pill gold">${ic("dice")} Casino</span>`);
+const platTags = (ps) => html`${(ps || []).map((p) => html`<span class="tag">${p === "meta" ? "Meta" : "Google"}</span> `)}`;
+const avatar = (t, cls = "") => {
+  const b = t.brand || {};
+  if (b.logo_url) return html`<div class="avatar ${cls}" style="background:var(--panel-3)"><img src="${assetURL(b.logo_url)}" alt=""></div>`;
+  const c1 = /^#[0-9a-f]{6}$/i.test(b.primary_color || "") ? b.primary_color : "#3b2a6b";
+  const c2 = /^#[0-9a-f]{6}$/i.test(b.secondary_color || "") ? b.secondary_color : "#e3b341";
+  return html`<div class="avatar ${cls}" style="background:linear-gradient(135deg, ${c1}, ${c2})">${initials(t.name)}</div>`;
+};
+
+// ───────────────────────── tema ─────────────────────────
+function applyTheme(t) {
+  if (t === "dark" || t === "light") document.documentElement.dataset.theme = t;
+  else delete document.documentElement.dataset.theme;
+}
+applyTheme(store.get("zx-theme"));
+
+// ───────────────────────── login ─────────────────────────
+function viewLogin(err) {
+  stopPoll();
+  $("#root").className = "";
+  $("#root").innerHTML = out(html`
+  <div class="login">
+    <div class="login-art">
+      <div class="brand" style="padding:0">
+        <div class="brand-mark">${ic("zap")}</div>
+        <div><div class="brand-name">ZENTRIX</div><div class="brand-sub" style="color:#9a9ab2">Ads Automation</div></div>
+      </div>
+      <div>
+        <h1>Campañas de video que se <em>crean, publican y optimizan</em> solas.</h1>
+        <p>Guiones con IA, videos en todos los formatos y publicación directa en Meta y Google Ads, para casinos y proveedores del sector.</p>
+      </div>
+      <div class="login-feats">
+        <div><b>${ic("spark")} Guiones con IA</b>Variantes listas para A/B testing.</div>
+        <div><b>${ic("film")} Videos automáticos</b>9:16, 1:1 y 16:9 en minutos.</div>
+        <div><b>${ic("send")} Meta + Google</b>Publicación directa en tus cuentas.</div>
+        <div><b>${ic("zap")} Piloto automático</b>Renueva y optimiza sin que hagas nada.</div>
+      </div>
+    </div>
+    <div class="login-form">
+      <form class="login-card stack" data-form="login" autocomplete="on">
+        <div>
+          <h2>Bienvenido</h2>
+          <p class="muted" style="margin:0">Entra con tu clave de acceso.</p>
+        </div>
+        ${err ? html`<div class="banner bad">${ic("alert")}<div class="grow">${err}</div></div>` : ""}
+        <div class="field">
+          <label for="k">Clave de acceso</label>
+          <input class="input" id="k" name="key" type="password" autocomplete="current-password" placeholder="••••••••••••••••" required autofocus>
+          <span class="hint">Es el valor de <span class="mono">ADMIN_API_KEY</span> en el archivo <span class="mono">.env</span> del servidor.</span>
+        </div>
+        <button class="btn primary block" type="submit" data-busy=" Entrando…">Entrar ${ic("right")}</button>
+      </form>
+    </div>
+  </div>`);
+  setTimeout(() => $("#k")?.focus(), 30);
+}
+
+function logout() {
+  S.key = "";
+  store.del("zx-key");
+  viewLogin();
+}
+
+// ───────────────────────── shell ─────────────────────────
+const NAV = [
+  ["#/", "dash", "Resumen"],
+  ["#/campanas", "mega", "Campañas"],
+  ["#/clientes", "building", "Clientes"],
+  ["#/piloto", "zap", "Piloto automático"],
+  ["#/ajustes", "gear", "Ajustes"],
+];
+
+function renderShell() {
+  $("#root").className = "";
+  $("#root").innerHTML = out(html`
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">${ic("zap")}</div>
+        <div><div class="brand-name">ZENTRIX</div><div class="brand-sub">Ads Automation</div></div>
+      </div>
+      <button class="btn primary" data-act="new-campaign" style="margin-bottom:10px">${ic("plus")} Nueva campaña</button>
+      <nav class="nav" id="nav">
+        ${NAV.map(([h, i, l]) => html`<a href="${h}" data-nav="${h}">${ic(i)}<span>${l}</span><span class="count hide-empty" data-count="${h}"></span></a>`)}
+      </nav>
+      <div class="sidebar-foot">
+        <button class="btn ghost sm" data-act="theme">${ic("moon")} <span id="theme-label">Tema</span></button>
+        <button class="btn ghost sm" data-act="logout">${ic("logout")} Salir</button>
+      </div>
+    </aside>
+    <div class="main">
+      <header class="topbar" id="topbar">
+        <div style="min-width:0">
+          <div class="crumbs" id="crumbs"></div>
+          <h1 id="title"></h1>
+        </div>
+        <div class="spacer"></div>
+        <div class="row" id="actions"></div>
+      </header>
+      <main class="content" id="content"></main>
+    </div>
+    <nav class="mobile-nav">
+      ${NAV.map(([h, i, l]) => html`<a href="${h}" data-nav="${h}">${ic(i)}<span>${l.split(" ")[0]}</span></a>`)}
+    </nav>
+  </div>`);
+  updateThemeLabel();
+  window.addEventListener("scroll", () => $("#topbar")?.classList.toggle("scrolled", window.scrollY > 4), { passive: true });
+}
+
+function updateThemeLabel() {
+  const t = store.get("zx-theme") || "auto";
+  const el = $("#theme-label");
+  if (el) el.textContent = { auto: "Tema: automático", dark: "Tema: oscuro", light: "Tema: claro" }[t];
+}
+
+function setPage({ title, crumbs = [], actions = "" }) {
+  document.title = title ? `${title} · ZENTRIX` : "ZENTRIX";
+  $("#title").textContent = title || "";
+  $("#crumbs").innerHTML = out(html`${crumbs.map(([h, l], i) => html`${i ? ic("chev") : ""}<a href="${h}">${l}</a>`)}`);
+  $("#crumbs").style.display = crumbs.length ? "" : "none";
+  $("#actions").innerHTML = out(actions);
+}
+
+function setContent(v) { $("#content").innerHTML = out(v); }
+
+function skeleton() {
+  return html`<div class="grid g4" style="margin-top:8px">${[1, 2, 3, 4].map(() => html`<div class="card kpi"><div class="skeleton" style="height:14px;width:50%"></div><div class="skeleton" style="height:30px;width:70%"></div></div>`)}</div>
+  <div class="card" style="margin-top:18px;padding:22px"><div class="skeleton" style="height:16px;width:30%;margin-bottom:16px"></div>${[1, 2, 3].map(() => html`<div class="skeleton" style="height:44px;margin-bottom:10px"></div>`)}</div>`;
+}
+
+function errorBox(e, retry = true) {
+  return html`<div class="card"><div class="empty"><div class="e-ic" style="color:var(--bad)">${ic("alert")}</div><h3>No se pudo cargar</h3><p>${e.message || e}</p>${retry ? html`<button class="btn" data-act="reload">${ic("refresh")} Reintentar</button>` : ""}</div></div>`;
+}
+
+function stopPoll() { if (S.timer) { clearInterval(S.timer); S.timer = null; } }
+function poll(fn, ms = 4000) { stopPoll(); S.timer = setInterval(() => { if (!document.hidden) fn(); }, ms); }
+
+// ───────────────────────── router ─────────────────────────
+const ROUTES = [
+  [/^#?\/?$/, viewDashboard],
+  [/^#\/campanas$/, viewCampaigns],
+  [/^#\/campanas\/([\w-]+)$/, viewCampaign],
+  [/^#\/clientes$/, viewClients],
+  [/^#\/clientes\/([\w-]+)(?:\/(\w+))?$/, viewClient],
+  [/^#\/piloto$/, viewAutopilot],
+  [/^#\/ajustes$/, viewSettings],
+];
+
+async function route() {
+  if (!S.key) return viewLogin();
+  if (!$(".shell")) renderShell();
+  stopPoll();
+  closeOverlay();
+  const h = (location.hash || "#/").split("?")[0];
+  const base = "#/" + (h.split("/")[1] || "");
+  $$("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === (base === "#/" ? "#/" : base)));
+  for (const [re, fn] of ROUTES) {
+    const m = h.match(re);
+    if (m) {
+      window.scrollTo(0, 0);
+      try { await fn(...m.slice(1)); } catch (e) { console.error(e); setContent(errorBox(e)); }
+      return;
+    }
+  }
+  location.hash = "#/";
+}
+
+async function loadTenants(force) {
+  if (!S.tenants || force) S.tenants = await GET("/v1/tenants");
+  return S.tenants;
+}
+
+// ───────────────────────── vista: resumen ─────────────────────────
+async function viewDashboard() {
+  setPage({ title: "Resumen", actions: html`<button class="btn primary hide-m" data-act="new-campaign">${ic("plus")} Nueva campaña</button>` });
+  setContent(skeleton());
+  const [ov, tenants, camps] = await Promise.all([GET("/v1/overview"), loadTenants(true), GET("/v1/campaigns")]);
+  const o = ov.overview;
+  const anyAccount = tenants.some((t) => t.ad_accounts > 0);
+  const anyAuto = tenants.some((t) => t.autopilot);
+  const steps = [
+    [ov.claude_configured, "Conecta la IA (Claude)", "Pega tu clave de API para que la IA escriba los guiones.", "#/ajustes", "Ir a Ajustes"],
+    [tenants.length > 0, "Crea tu primer cliente", "Un casino o una empresa B2B a la que le harás publicidad.", "#/clientes?nuevo", "Crear cliente"],
+    [anyAccount, "Conecta Meta o Google Ads", "Las cuentas publicitarias donde se publicarán los anuncios.", tenants[0] ? `#/clientes/${tenants[0].id}/cuentas` : "#/clientes", "Conectar"],
+    [o.campaigns > 0, "Lanza tu primera campaña", "Escribe el brief y la plataforma hace el resto.", "new-campaign", "Nueva campaña"],
+    [anyAuto, "Activa el piloto automático", "Campañas nuevas y optimización sin intervención.", "#/piloto", "Activar"],
+  ];
+  const done = steps.filter((s) => s[0]).length;
+  const ctr = o.impressions ? o.clicks / o.impressions : 0;
+  const order = ["live", "review", "generating", "rendering", "queued", "approved", "publishing", "rejected", "failed"];
+  const colors = { live: "var(--ok)", review: "var(--warn)", generating: "var(--info)", rendering: "var(--violet)", queued: "var(--muted)", approved: "var(--info)", publishing: "var(--gold)", rejected: "var(--bad)", failed: "#be123c" };
+  const total = Object.values(o.by_status).reduce((a, b) => a + b, 0);
+
+  setContent(html`
+    ${!ov.claude_configured ? html`<div class="banner warn" style="margin-bottom:18px">${ic("alert")}<div class="grow"><b>La IA no está conectada</b>Mientras tanto, los guiones se generan con plantillas básicas. Conecta Claude para obtener creativos de verdad.</div><a class="btn sm" href="#/ajustes">Conectar</a></div>` : ""}
+    ${done < steps.length ? html`
+    <div class="card" style="margin-bottom:18px">
+      <div class="card-head">
+        <div><h3>Primeros pasos</h3><p>${done} de ${steps.length} completados</p></div>
+        <div class="spacer"></div>
+        <div style="width:160px" class="hide-m"><div class="progress"><span style="width:${(done / steps.length) * 100}%"></span></div></div>
+      </div>
+      <div class="card-body" style="padding-top:4px;padding-bottom:4px">
+        <div class="steps">
+          ${steps.map(([ok, t, d, href, cta], i) => html`
+          <div class="step ${ok ? "done" : ""}">
+            <div class="n">${ok ? ic("check") : i + 1}</div>
+            <div class="t"><b>${t}</b><span>${d}</span></div>
+            ${ok ? "" : href === "new-campaign" ? html`<button class="btn sm" data-act="new-campaign">${cta}</button>` : html`<a class="btn sm" href="${href}">${cta}</a>`}
+          </div>`)}
+        </div>
+      </div>
+    </div>` : ""}
+
+    <div class="grid g4">
+      ${kpi("eye", "Impresiones", compact(o.impressions), "últimos 7 días", true)}
+      ${kpi("click", "Clics", compact(o.clicks), "últimos 7 días")}
+      ${kpi("percent", "CTR", o.impressions ? (ctr * 100).toFixed(2).replace(".", ",") + " %" : "—", "clics / impresiones")}
+      ${kpi("dollar", "Inversión", o.spend_micros ? compact(o.spend_micros / 1e6) : "0", "en la moneda de cada cuenta")}
+    </div>
+
+    <div class="grid g3" style="margin-top:18px">
+      <div class="card span2">
+        <div class="card-head"><div><h3>Campañas recientes</h3><p>${o.campaigns} en total</p></div><div class="spacer"></div><a class="btn ghost sm" href="#/campanas">Ver todas ${ic("right")}</a></div>
+        ${camps.length ? html`<div>${camps.slice(0, 6).map((c) => html`
+          <a class="list-item" href="#/campanas/${c.id}">
+            <div class="avatar" style="width:36px;height:36px;background:var(--panel-3);color:var(--gold)">${ic(c.status === "live" ? "trend" : "mega")}</div>
+            <div style="flex:1;min-width:0"><div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${c.name}</div><div class="small muted">${c.tenant_name} · ${ago(c.created_at)}</div></div>
+            ${pill(c.status)}
+          </a>`)}</div>` : html`<div class="empty"><div class="e-ic">${ic("mega")}</div><h3>Todavía no hay campañas</h3><p>Crea la primera y en minutos tendrás guiones y videos listos.</p><button class="btn primary" data-act="new-campaign">${ic("plus")} Nueva campaña</button></div>`}
+      </div>
+      <div class="stack">
+        <div class="card card-pad">
+          <div class="label" style="margin-bottom:14px">Estado de las campañas</div>
+          ${total ? html`
+            <div class="bar" style="margin-bottom:14px">${order.filter((s) => o.by_status[s]).map((s) => html`<span style="width:${(o.by_status[s] / total) * 100}%;background:${colors[s]}" title="${STATUS[s][0]}"></span>`)}</div>
+            <div class="legend">${order.filter((s) => o.by_status[s]).map((s) => html`<span><i style="background:${colors[s]}"></i>${STATUS[s][0]} · <b>${o.by_status[s]}</b></span>`)}</div>`
+          : html`<p class="muted small" style="margin:0">Sin datos todavía.</p>`}
+        </div>
+        <div class="grid g2" style="gap:12px">
+          ${kpi("play", "Anuncios activos", num(o.active_ads), "")}
+          ${kpi("film", "Variantes", num(o.creatives), "aprobadas")}
+        </div>
+        <a class="card card-pad" href="#/piloto" style="display:flex;gap:14px;align-items:center">
+          <div class="avatar" style="background:${anyAuto ? "var(--ok-bg)" : "rgba(139,92,246,.15)"};color:${anyAuto ? "var(--ok)" : "#a78bfa"}">${ic("zap")}</div>
+          <div style="flex:1"><b>Piloto automático</b><div class="small muted">${anyAuto ? `Activo en ${tenants.filter((t) => t.autopilot).length} cliente(s)` : "Desactivado"}</div></div>
+          ${ic("chev")}
+        </a>
+      </div>
+    </div>`);
+  if (camps.some((c) => IN_PROGRESS.has(c.status))) poll(() => location.hash.match(/^#?\/?$/) && viewDashboardQuiet(), 6000);
+}
+async function viewDashboardQuiet() { const y = window.scrollY; await viewDashboard(); window.scrollTo(0, y); }
+
+function kpi(i, label, value, sub, accent) {
+  return html`<div class="card kpi ${accent ? "accent" : ""}"><div class="k-label">${ic(i)}${label}</div><div class="k-value">${value}</div>${sub ? html`<div class="k-sub">${sub}</div>` : ""}</div>`;
+}
+
+// ───────────────────────── vista: campañas ─────────────────────────
+const FILTERS = [["all", "Todas"], ["progress", "En curso"], ["review", "Revisión"], ["live", "Publicadas"], ["problem", "Con problemas"]];
+async function viewCampaigns() {
+  const q = new URLSearchParams(location.hash.split("?")[1] || "");
+  setPage({ title: "Campañas", actions: html`<button class="btn primary" data-act="new-campaign">${ic("plus")} <span class="hide-m">Nueva campaña</span></button>` });
+  setContent(skeleton());
+  const [camps, tenants] = await Promise.all([GET("/v1/campaigns"), loadTenants()]);
+  S.campFilter = S.campFilter || "all";
+  S.campTenant = q.get("cliente") || S.campTenant || "";
+  const render = (list) => {
+    const f = S.campFilter;
+    const rows = list.filter((c) => (!S.campTenant || c.tenant_id === S.campTenant) && (f === "all" || (f === "progress" && IN_PROGRESS.has(c.status)) || (f === "review" && c.status === "review") || (f === "live" && c.status === "live") || (f === "problem" && (c.status === "failed" || c.status === "rejected"))));
+    setContent(html`
+      <div class="row" style="margin-bottom:16px;justify-content:space-between">
+        <div class="seg">${FILTERS.map(([k, l]) => html`<button class="${f === k ? "on" : ""}" data-act="camp-filter" data-v="${k}">${l}</button>`)}</div>
+        <select class="input" style="width:auto;min-width:200px" data-change="camp-tenant">
+          <option value="">Todos los clientes</option>
+          ${tenants.map((t) => html`<option value="${t.id}" ${t.id === S.campTenant ? "selected" : ""}>${t.name}</option>`)}
+        </select>
+      </div>
+      <div class="card" style="overflow:hidden">
+        ${rows.length ? html`
+        <table class="table">
+          <thead><tr><th>Campaña</th><th>Estado</th><th class="hide-m">Plataformas</th><th>Países</th><th class="num">Presupuesto / día</th><th>Creada</th></tr></thead>
+          <tbody>${rows.map((c) => html`
+            <tr data-href="#/campanas/${c.id}">
+              <td><div class="t-main">${c.name}</div><div class="t-sub">${c.tenant_name}</div></td>
+              <td>${pill(c.status)}</td>
+              <td class="hide-m">${platTags(c.platforms)}</td>
+              <td>${c.countries.join(", ")}</td>
+              <td class="num">${money(c.daily_budget_cents, c.currency)}</td>
+              <td class="muted small">${ago(c.created_at)}</td>
+            </tr>`)}</tbody>
+        </table>` : html`<div class="empty"><div class="e-ic">${ic("mega")}</div><h3>${list.length ? "Nada con este filtro" : "Todavía no hay campañas"}</h3><p>${list.length ? "Prueba con otro filtro o cliente." : "Crea la primera: escribe qué quieres comunicar y la IA hace guiones y videos."}</p>${list.length ? "" : html`<button class="btn primary" data-act="new-campaign">${ic("plus")} Nueva campaña</button>`}</div>`}
+      </div>`);
+  };
+  S.renderCampaigns = () => render(camps);
+  render(camps);
+  if (camps.some((c) => IN_PROGRESS.has(c.status))) poll(async () => { if (location.hash.startsWith("#/campanas") && !location.hash.match(/campanas\/./)) { const fresh = await GET("/v1/campaigns"); camps.splice(0, camps.length, ...fresh); render(camps); } }, 5000);
+}
+
+// ───────────────────────── vista: detalle de campaña ─────────────────────────
+const EVENTS = {
+  started: ["Proceso iniciado", "spark", ""],
+  scripts_generated: ["Guiones generados", "spark", "gold", (d) => `${d.variants} variantes`],
+  revising_variant: ["Corrección automática", "wand", "", (d) => `Variante ${d.variant + 1}: ${(d.violations || []).map((v) => v.message).join("; ")}`],
+  age_min_raised: ["Edad mínima ajustada", "shield", "", (d) => `${d.from}+ → ${d.to}+ por la jurisdicción más estricta`],
+  videos_rendered: ["Videos listos", "film", "gold", (d) => `${d.variants} variantes × 3 formatos`],
+  published: ["Publicada", "send", "ok", (d) => `${d.platform === "meta" ? "Meta" : "Google"} · ${d.ads} anuncios${(d.warnings || []).length ? " · " + d.warnings.join("; ") : ""}`],
+  rejected: ["Bloqueada por la revisión", "alert", "bad", (d) => (d.violations || []).filter((v) => v.severity === "block").map((v) => v.message).join("; ")],
+  failed: ["Error", "alert", "bad", (d) => d.error],
+  approved_by_human: ["Aprobada manualmente", "check", "ok"],
+  status_active: ["Anuncios activados", "play", "ok", (d) => Object.entries(d || {}).map(([k, v]) => `${k}: ${v}`).join(" · ")],
+  status_paused: ["Anuncios pausados", "pause", "", (d) => Object.entries(d || {}).map(([k, v]) => `${k}: ${v}`).join(" · ")],
+  optimizer_paused: ["Optimizador: variante pausada", "trend", "gold", (d) => `${d.platform === "meta" ? "Meta" : "Google"}: ${(d.creatives || []).length} variante(s) con bajo rendimiento`],
+  autopilot_created: ["Creada por el piloto automático", "zap", "gold", (d) => (d.avoid_angles ? `Evitando ${d.avoid_angles} ángulos ya usados` : "")],
+  autopilot_retired: ["Retirada por el piloto automático", "zap", "", () => "Reemplazada por una campaña más nueva"],
+  retried: ["Reintentada", "refresh", ""],
+};
+
+const PIPE = [["Guiones", "spark"], ["Videos", "film"], ["Revisión", "eye"], ["Publicación", "send"], ["En vivo", "trend"]];
+function stage(c, events) {
+  const has = (k) => events.some((e) => e.kind === k);
+  const reached = has("published") ? 4 : has("videos_rendered") ? 2 : has("scripts_generated") ? 1 : 0;
+  switch (c.status) {
+    case "queued": case "generating": return { cur: 0 };
+    case "rendering": return { cur: 1 };
+    case "review": return { cur: 2 };
+    case "approved": case "publishing": return { cur: 3 };
+    case "live": return { cur: 5 };
+    default: return { cur: reached, fail: true };
+  }
+}
+
+async function viewCampaign(id, quiet) {
+  if (!quiet) { setPage({ title: "Campaña", crumbs: [["#/campanas", "Campañas"]] }); setContent(skeleton()); }
+  const d = await GET(`/v1/campaigns/${id}`);
+  const c = d.campaign;
+  const t = d.tenant || {};
+  const st = stage(c, d.events);
+  const pubs = d.publications.filter((p) => p.creative_id);
+  const activeAds = pubs.filter((p) => p.status === "active").length;
+  const hasPubs = d.publications.length > 0;
+
+  const actions = [];
+  if (c.status === "review") actions.push(html`<button class="btn primary" data-act="approve" data-id="${c.id}" data-busy=" Aprobando…">${ic("check")} Aprobar y publicar</button>`);
+  if (c.status === "live" && pubs.length) {
+    if (activeAds < pubs.length) actions.push(html`<button class="btn primary" data-act="activate" data-id="${c.id}" data-busy=" Activando…">${ic("play")} Activar anuncios</button>`);
+    if (activeAds > 0) actions.push(html`<button class="btn" data-act="pause" data-id="${c.id}" data-busy=" Pausando…">${ic("pause")} Pausar</button>`);
+  }
+  if ((c.status === "failed" || c.status === "rejected") && !hasPubs) actions.push(html`<button class="btn" data-act="retry" data-id="${c.id}" data-busy=" …">${ic("refresh")} Reintentar</button>`);
+  const livePill = c.status === "live" && pubs.length ? (activeAds ? html`<span class="pill ok live"><span class="dot"></span>En vivo · ${activeAds} anuncios</span>` : html`<span class="pill"><span class="dot"></span>Publicada · en pausa</span>`) : pill(c.status);
+  setPage({ title: c.name, crumbs: [["#/campanas", "Campañas"], [`#/clientes/${c.tenant_id}`, t.name || "Cliente"]], actions: html`${livePill}${actions}` });
+
+  // métricas por creativo
+  const mByCreative = {};
+  pubs.forEach((p) => {
+    const m = mByCreative[p.creative_id] || (mByCreative[p.creative_id] = { impressions: 0, clicks: 0, conversions: 0, status: [] });
+    m.impressions += p.metrics.impressions || 0;
+    m.clicks += p.metrics.clicks || 0;
+    m.conversions += p.metrics.conversions || 0;
+    m.status.push([p.platform, p.status]);
+  });
+
+  const brief = typeof c.brief === "string" ? c.brief : c.brief?.brief && typeof c.brief.brief === "string" ? c.brief.brief : JSON.stringify(c.brief, null, 2);
+  const mode = c.auto_publish ? (c.activate_on_publish ? "Automático: publica y activa" : "Publica en pausa") : "Revisión manual antes de publicar";
+
+  setContent(html`
+    <div class="card" style="margin-bottom:18px">
+      <div class="stepper">
+        ${PIPE.map(([l, i], idx) => {
+          const cls = st.fail && idx === st.cur ? "fail" : idx < st.cur ? "done" : idx === st.cur && !st.fail ? "cur" : "";
+          return html`<div class="s ${cls}"><div class="c">${cls === "done" ? ic("check") : cls === "fail" ? ic("x") : cls === "cur" && IN_PROGRESS.has(c.status) ? raw('<span class="spin"></span>') : ic(i)}</div><b>${l}</b><div class="ln"></div></div>`;
+        })}
+      </div>
+    </div>
+
+    ${c.status === "rejected" ? html`<div class="banner bad" style="margin-bottom:18px">${ic("shield")}<div class="grow"><b>La campaña fue bloqueada antes de publicar</b>${c.error}${t.kind !== "b2b" ? html`<div class="small" style="margin-top:6px">Revisa las <a href="#/clientes/${c.tenant_id}/licencias" style="text-decoration:underline">licencias</a> y las <a href="#/clientes/${c.tenant_id}/cuentas" style="text-decoration:underline">cuentas certificadas</a> del cliente, o si es un proveedor de herramientas, cámbialo a tipo B2B.</div>` : ""}</div></div>` : ""}
+    ${c.status === "failed" ? html`<div class="banner bad" style="margin-bottom:18px">${ic("alert")}<div class="grow"><b>Algo falló</b>${c.error}</div>${c.error.includes("clave") || c.error.includes("Claude") ? html`<a class="btn sm" href="#/ajustes">Revisar clave</a>` : ""}</div>` : ""}
+    ${c.status === "live" && c.error ? html`<div class="banner warn" style="margin-bottom:18px">${ic("alert")}<div class="grow"><b>Publicada con avisos</b>${c.error}</div></div>` : ""}
+    ${c.status === "review" ? html`<div class="banner info" style="margin-bottom:18px">${ic("eye")}<div class="grow"><b>Lista para revisar</b>Mira los videos de cada variante. Si te gustan, apruébala y se publicará en ${c.platforms.map((p) => (p === "meta" ? "Meta" : "Google")).join(" y ")}.</div></div>` : ""}
+    ${c.status === "live" && pubs.length && activeAds === 0 ? html`<div class="banner info" style="margin-bottom:18px">${ic("pause")}<div class="grow"><b>Los anuncios están en pausa</b>Ya están creados en las plataformas. Actívalos cuando quieras empezar a invertir.</div></div>` : ""}
+    ${IN_PROGRESS.has(c.status) ? html`<div class="banner info" style="margin-bottom:18px">${raw('<span class="spin" style="width:16px;height:16px;border:2px solid var(--info);border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite;flex:none;margin-top:2px"></span>')}<div class="grow"><b>${STATUS[c.status][0]}…</b>${STATUS[c.status][2]}. Esta página se actualiza sola.</div></div>` : ""}
+
+    <div class="row" style="margin:8px 0 14px;justify-content:space-between">
+      <h3 style="margin:0;font-size:16px">Variantes ${d.creatives.length ? html`<span class="muted" style="font-weight:500">· ${d.creatives.filter((x) => x.approved).length} aprobadas</span>` : ""}</h3>
+    </div>
+    ${d.creatives.length ? html`<div class="variants">${d.creatives.map((cr) => variantCard(cr, mByCreative[cr.id]))}</div>`
+      : html`<div class="card"><div class="empty"><div class="e-ic">${ic("spark")}</div><h3>${IN_PROGRESS.has(c.status) ? "La IA está trabajando" : "Sin variantes"}</h3><p>${IN_PROGRESS.has(c.status) ? "Los guiones y videos aparecerán aquí en unos minutos." : "Esta campaña no generó variantes."}</p></div></div>`}
+
+    <div class="grid g3" style="margin-top:22px">
+      <div class="card span2">
+        <div class="card-head"><h3>Detalles</h3></div>
+        <div class="card-body">
+          <dl class="kv">
+            <dt>Cliente</dt><dd><a href="#/clientes/${c.tenant_id}" style="font-weight:600">${t.name}</a> ${kindPill(t.kind)}</dd>
+            <dt>Origen</dt><dd>${d.source === "autopilot" ? html`<span class="pill gold">${ic("zap")} Piloto automático</span>` : "Manual"}</dd>
+            <dt>Modo</dt><dd>${mode}</dd>
+            <dt>Plataformas</dt><dd>${platTags(c.platforms)}</dd>
+            <dt>Países</dt><dd>${c.countries.map((x) => COUNTRIES[x] ? `${COUNTRIES[x]} (${x})` : x).join(", ")}</dd>
+            <dt>Presupuesto diario</dt><dd class="tnum">${money(c.daily_budget_cents, c.currency)}</dd>
+            <dt>Idioma</dt><dd>${LANGS[c.language] || c.language}</dd>
+            <dt>Edad mínima</dt><dd>${c.age_min}+</dd>
+            <dt>Destino</dt><dd><a href="${c.landing_url}" target="_blank" rel="noopener noreferrer" style="color:var(--info)">${c.landing_url} ${ic("ext")}</a></dd>
+            <dt>Brief</dt><dd style="white-space:pre-wrap;color:var(--text-2)">${brief}</dd>
+          </dl>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>Actividad</h3></div>
+        <div class="card-body" style="padding-top:12px">
+          <div class="timeline">${d.events.slice().reverse().map((e) => {
+            const [l, i, cls, f] = EVENTS[e.kind] || [e.kind, "info", ""];
+            let det = "";
+            try { det = f ? f(e.data || {}) : ""; } catch {}
+            return html`<div class="tl"><div class="ic ${cls}">${ic(i)}</div><div style="min-width:0"><b>${l}</b><div class="when">${fullDate(e.created_at)}</div>${det ? html`<div class="detail">${det}</div>` : ""}</div></div>`;
+          })}</div>
+          ${d.events.length ? "" : html`<p class="muted small">Sin actividad todavía.</p>`}
+        </div>
+      </div>
+    </div>`);
+
+  if (IN_PROGRESS.has(c.status) || c.status === "live") {
+    poll(async () => {
+      if (location.hash !== `#/campanas/${id}`) return stopPoll();
+      if ($("video") && $$("video").some((v) => !v.paused)) return; // no interrumpir reproducción
+      const y = window.scrollY; await viewCampaign(id, true); window.scrollTo(0, y);
+    }, IN_PROGRESS.has(c.status) ? 4000 : 30000);
+  }
+}
+
+const FMTS = [["9x16", "9:16"], ["1x1", "1:1"], ["16x9", "16:9"]];
+function variantCard(cr, m) {
+  const s = cr.script || {};
+  const vids = cr.videos || {};
+  const first = FMTS.find(([f]) => vids[f]);
+  const comp = cr.compliance || {};
+  const viol = (comp.violations || []);
+  return html`
+  <div class="card variant">
+    <div class="v-media ${first ? "f" + first[0] : ""}" data-variant="${cr.id}">
+      ${first ? html`
+        <video src="${mediaURL(vids[first[0]].path)}" poster="${mediaURL(vids[first[0]].thumbnail)}" controls playsinline preload="none"></video>
+        <div class="v-formats">${FMTS.filter(([f]) => vids[f]).map(([f, l]) => html`<button class="${f === first[0] ? "on" : ""}" data-act="fmt" data-f="${f}" data-src="${mediaURL(vids[f].path)}" data-poster="${mediaURL(vids[f].thumbnail)}">${l}</button>`)}</div>
+        <a class="v-dl" href="${mediaURL(vids[first[0]].path)}" download title="Descargar">${ic("download")}</a>`
+      : html`<div class="ph">${cr.approved ? html`${raw('<span class="spin" style="width:26px;height:26px;border:2.5px solid var(--muted);border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite"></span>')}<span>Creando video…</span>` : html`${ic("shield")}<span>No pasó la revisión</span>`}</div>`}
+    </div>
+    <div class="v-body">
+      <div class="row" style="justify-content:space-between"><div class="v-angle">${s.angle || `Variante ${cr.variant + 1}`}</div>${cr.approved ? html`<span class="pill ok">${ic("check")} Aprobada</span>` : html`<span class="pill bad">${ic("x")} Rechazada</span>`}</div>
+      <div class="v-head">${s.headline}</div>
+      <div class="v-copy">${s.primary_text}</div>
+      ${s.cta ? html`<span class="tag v-cta">${s.cta}</span>` : ""}
+      ${s.disclaimer ? html`<div class="v-disc">${s.disclaimer}</div>` : ""}
+      ${viol.length ? html`<div class="viol">${viol.map((v) => html`<div class="${v.severity === "warn" ? "warn" : ""}"><code>${v.code}</code>${v.message}</div>`)}</div>` : ""}
+      ${m ? html`
+        <div class="v-metrics">
+          <div><b>${compact(m.impressions)}</b><span>Impresiones</span></div>
+          <div><b>${compact(m.clicks)}</b><span>Clics</span></div>
+          <div><b>${pct(m.clicks, m.impressions)}</b><span>CTR</span></div>
+        </div>
+        <div class="row">${m.status.map(([p, st]) => html`<span class="pill ${st === "active" ? "ok" : ""}">${p === "meta" ? "Meta" : "Google"} · ${st === "active" ? "activo" : "en pausa"}</span>`)}</div>` : ""}
+    </div>
+  </div>`;
+}
+
+// ───────────────────────── vista: clientes ─────────────────────────
+async function viewClients() {
+  setPage({ title: "Clientes", actions: html`<button class="btn primary" data-act="new-client">${ic("plus")} <span class="hide-m">Nuevo cliente</span></button>` });
+  setContent(skeleton());
+  const tenants = await loadTenants(true);
+  setContent(html`
+    <div class="page-head"><div><p>Cada cliente es un casino o una empresa B2B. Aquí configuras su marca, sus cuentas de Meta y Google y su piloto automático.</p></div></div>
+    <div class="card" style="overflow:hidden">
+      ${tenants.length ? tenants.map((t) => html`
+        <a class="list-item" href="#/clientes/${t.id}">
+          ${avatar(t)}
+          <div style="flex:1;min-width:0">
+            <div class="row" style="gap:8px"><b>${t.name}</b>${kindPill(t.kind)}${t.autopilot ? html`<span class="pill ok live"><span class="dot"></span>Piloto activo</span>` : ""}</div>
+            <div class="small muted">${t.campaigns} campañas · ${t.ad_accounts} cuentas conectadas${t.kind !== "b2b" ? ` · ${t.licenses} licencias` : ""}</div>
+          </div>
+          ${ic("chev")}
+        </a>`) : html`<div class="empty"><div class="e-ic">${ic("building")}</div><h3>Agrega tu primer cliente</h3><p>Puede ser un casino que busca jugadores o una empresa que vende herramientas para casinos (B2B).</p><button class="btn primary" data-act="new-client">${ic("plus")} Nuevo cliente</button></div>`}
+    </div>`);
+  if (location.hash.includes("?nuevo")) openNewClient();
+}
+
+const CLIENT_TABS = [["marca", "palette", "Marca"], ["cuentas", "link", "Cuentas"], ["licencias", "license", "Licencias"], ["piloto", "zap", "Piloto automático"], ["campanas", "mega", "Campañas"]];
+async function viewClient(id, tab = "marca") {
+  setPage({ title: "Cliente", crumbs: [["#/clientes", "Clientes"]] });
+  setContent(skeleton());
+  const d = await GET(`/v1/tenants/${id}`);
+  const t = d.tenant;
+  t.brand = t.brand || {};
+  S.client = d;
+  const tabs = CLIENT_TABS.filter(([k]) => !(k === "licencias" && t.kind === "b2b"));
+  if (!tabs.some(([k]) => k === tab)) tab = "marca";
+  setPage({ title: t.name, crumbs: [["#/clientes", "Clientes"]], actions: html`<button class="btn primary" data-act="new-campaign" data-tenant="${t.id}">${ic("plus")} <span class="hide-m">Nueva campaña</span></button>` });
+  let body;
+  if (tab === "marca") body = clientBrand(d);
+  else if (tab === "cuentas") body = clientAccounts(d);
+  else if (tab === "licencias") body = clientLicenses(d);
+  else if (tab === "piloto") body = clientAutopilot(d);
+  else body = await clientCampaigns(d);
+  setContent(html`
+    <div class="client-hero" style="margin:4px 0 22px">
+      ${avatar(t, "lg")}
+      <div><div class="row" style="gap:8px"><h2 style="margin:0;font-size:22px">${t.name}</h2>${kindPill(t.kind)}</div>
+      <div class="muted small">Cliente desde ${new Date(t.created_at).toLocaleDateString("es", { dateStyle: "long" })}</div></div>
+    </div>
+    <div class="tabs">${tabs.map(([k, i, l]) => html`<a href="#/clientes/${t.id}/${k}" class="${k === tab ? "on" : ""}">${ic(i)}${l}</a>`)}</div>
+    ${body}`);
+}
+
+function kindChoice(name, cur) {
+  return html`<div class="choice-grid">
+    <label class="choice ${cur === "b2b" ? "on" : ""}"><input type="radio" name="${name}" value="b2b" ${cur === "b2b" ? "checked" : ""}><div class="ic">${ic("brief")}</div><div><b>Proveedor B2B</b><span>Software, plataformas o servicios para casinos. Sin licencias ni avisos de juego.</span></div></label>
+    <label class="choice ${cur !== "b2b" ? "on" : ""}"><input type="radio" name="${name}" value="operator" ${cur !== "b2b" ? "checked" : ""}><div class="ic">${ic("dice")}</div><div><b>Casino</b><span>Busca jugadores con dinero real. Meta y Google exigen licencia y su certificación.</span></div></label>
+  </div>`;
+}
+
+function clientBrand(d) {
+  const t = d.tenant, b = t.brand;
+  const bgs = (b.background_urls || []).map((u, i) => [u, (b.backgrounds || [])[i]]);
+  return html`
+  <form class="grid g3" data-form="brand" data-id="${t.id}">
+    <div class="card span2">
+      <div class="card-head"><div><h3>Identidad</h3><p>La IA y los videos usan estos datos.</p></div></div>
+      <div class="card-body stack">
+        <div class="grid g2">
+          <div class="field"><label>Nombre</label><input class="input" name="name" value="${t.name}" required></div>
+          <div class="field"><label>Nombre comercial en anuncios</label><input class="input" name="brand_name" value="${b.name || t.name}"></div>
+        </div>
+        <div class="field"><label>Tipo de cliente</label>${kindChoice("kind", t.kind)}</div>
+        <div class="grid g2">
+          <div class="field"><label>Color principal</label><div class="color-input"><input type="color" name="primary_color" value="${b.primary_color || "#1a0033"}"><span class="mono muted">${b.primary_color || "#1a0033"}</span></div></div>
+          <div class="field"><label>Color secundario</label><div class="color-input"><input type="color" name="secondary_color" value="${b.secondary_color || "#d4af37"}"><span class="mono muted">${b.secondary_color || "#d4af37"}</span></div></div>
+        </div>
+        <div class="field"><label>Tono de comunicación</label><input class="input" name="tone" value="${b.tone || ""}" placeholder="Ej.: elegante, emocionante, cercano"><span class="hint">Cómo quieres que suene la marca en los guiones.</span></div>
+        <div class="field"><label>Sobre la marca</label><textarea class="input" name="about" placeholder="Qué ofrece, qué la hace diferente, a quién se dirige…">${b.about || ""}</textarea></div>
+      </div>
+      <div class="d-foot" style="border-radius:0 0 var(--r) var(--r)"><button class="btn primary" type="submit" data-busy=" Guardando…">${ic("check")} Guardar cambios</button></div>
+    </div>
+    <div class="stack">
+      <div class="card card-pad stack">
+        <div class="label">Logo</div>
+        <label class="drop" data-drop="logo">
+          <div class="prev">${b.logo_url ? html`<img src="${assetURL(b.logo_url)}" alt="">` : ic("image")}</div>
+          <div><b>${b.logo_url ? "Cambiar logo" : "Subir logo"}</b><div class="small muted">PNG cuadrado, fondo transparente</div></div>
+          <input type="file" accept="image/png,image/jpeg,image/webp" hidden data-upload="logo" data-id="${t.id}">
+        </label>
+      </div>
+      <div class="card card-pad stack">
+        <div><div class="label">Fondos para los videos</div><div class="small muted">Fotos o clips de tu casino o producto. Si no subes nada se usan degradados con tus colores.</div></div>
+        ${bgs.length ? html`<div class="assets">${bgs.map(([u, p], i) => html`<div class="asset">${/\.(mp4|mov)/i.test(u) ? html`<video src="${assetURL(u)}" muted></video>` : html`<img src="${assetURL(u)}" alt="">`}<button type="button" data-act="rm-bg" data-i="${i}" data-id="${t.id}" title="Quitar">${ic("x")}</button></div>`)}</div>` : ""}
+        <label class="btn sm" style="align-self:flex-start">${ic("upload")} Agregar fondos<input type="file" accept="image/*,video/mp4,video/quicktime" multiple hidden data-upload="background" data-id="${t.id}"></label>
+      </div>
+      <div class="card card-pad stack">
+        <div><div class="label">Música</div><div class="small muted">Se mezcla de fondo bajo la voz.</div></div>
+        ${b.music_url ? html`<audio src="${assetURL(b.music_url)}" controls style="width:100%"></audio><button type="button" class="btn sm danger" data-act="rm-music" data-id="${t.id}" style="align-self:flex-start">${ic("trash")} Quitar</button>` : ""}
+        <label class="btn sm" style="align-self:flex-start">${ic("music")} ${b.music_url ? "Cambiar" : "Subir"} música<input type="file" accept="audio/*" hidden data-upload="music" data-id="${t.id}"></label>
+      </div>
+    </div>
+  </form>`;
+}
+
+function chips(name, values = [], suggestions = COUNTRIES) {
+  return html`<div class="stack" style="gap:8px">
+    <div class="chips" data-chips="${name}">
+      ${values.map((v) => chip(v))}
+      <input placeholder="${values.length ? "" : "Escribe un código y Enter (MX, CO, CA-ON…)"}" data-chip-input>
+      <input type="hidden" name="${name}" value="${values.join(",")}">
+    </div>
+    <div class="suggest">${Object.entries(suggestions).map(([k, l]) => html`<button type="button" data-act="chip-add" data-v="${k}" title="${l}">+ ${k}</button>`)}</div>
+  </div>`;
+}
+const chip = (v) => html`<span class="chip" data-v="${v}">${v}<button type="button" data-act="chip-rm" aria-label="Quitar">${ic("x")}</button></span>`;
+
+function clientAccounts(d) {
+  const t = d.tenant;
+  const acc = Object.fromEntries(d.ad_accounts.map((a) => [a.platform, a]));
+  const m = acc.meta, g = acc.google;
+  const mc = (m && m.config) || {}, gc = (g && g.config) || {};
+  const b2b = t.kind === "b2b";
+  const saved = "•••••• guardado (déjalo vacío para conservarlo)";
+  const cert = (a) => b2b ? "" : html`<div class="field"><label>Países donde la cuenta está autorizada para anuncios de juego</label>${chips("certified_countries", (a && a.certified_countries) || [])}<span class="hint">Donde ${a === g ? "Google te dio la certificación de juegos de azar" : "Meta te dio la autorización escrita para juego"}.</span></div>`;
+  const status = (a) => a ? html`<span class="pill ok">${ic("check")} Conectada</span>` : html`<span class="pill">No conectada</span>`;
+  return html`
+  ${b2b ? html`<div class="banner info" style="margin-bottom:18px">${ic("info")}<div class="grow"><b>Cliente B2B</b>Sus anuncios van dirigidos a empresas del sector, así que no necesitan certificación de juegos de azar.</div></div>` : ""}
+  <div class="grid g2">
+    <form class="card" data-form="account" data-platform="meta" data-id="${t.id}">
+      <div class="card-head"><div class="platform"><div class="logo meta">${ic("meta")}</div><div><h3>Meta Ads</h3><p>Facebook e Instagram</p></div></div><div class="spacer"></div>${status(m)}</div>
+      <div class="card-body stack">
+        <div class="grid g2">
+          <div class="field"><label>ID de la cuenta publicitaria</label><input class="input" name="external_id" value="${m ? m.external_id : ""}" placeholder="act_1234567890" required></div>
+          <div class="field"><label>ID de la página de Facebook</label><input class="input" name="page_id" value="${mc.page_id || ""}" placeholder="1234567890" required></div>
+        </div>
+        <div class="field"><label>Token de acceso</label><input class="input" name="access_token" type="password" autocomplete="off" placeholder="${m ? saved : "Token de un usuario del sistema"}" ${m ? "" : "required"}><span class="hint">Business Manager → Usuarios del sistema → Generar token (permisos ads_management y pages_read_engagement).</span></div>
+        <div class="field"><label>ID de Instagram <span class="muted">(opcional)</span></label><input class="input" name="instagram_user_id" value="${mc.instagram_user_id || ""}"></div>
+        ${cert(m)}
+      </div>
+      <div class="d-foot" style="border-radius:0 0 var(--r) var(--r)">
+        ${m ? html`<button type="button" class="btn ghost danger" data-act="rm-account" data-platform="meta" data-id="${t.id}">${ic("trash")} Desconectar</button><div style="flex:1"></div>` : ""}
+        <button class="btn primary" type="submit" data-busy=" Guardando…">${ic("link")} ${m ? "Guardar" : "Conectar Meta"}</button>
+      </div>
+    </form>
+
+    <form class="card" data-form="account" data-platform="google" data-id="${t.id}">
+      <div class="card-head"><div class="platform"><div class="logo google">${googleG}</div><div><h3>Google Ads</h3><p>YouTube y Discover (Demand Gen)</p></div></div><div class="spacer"></div>${status(g)}</div>
+      <div class="card-body stack">
+        <div class="grid g2">
+          <div class="field"><label>ID de cliente (Customer ID)</label><input class="input" name="external_id" value="${g ? g.external_id : ""}" placeholder="123-456-7890" required></div>
+          <div class="field"><label>ID de MCC <span class="muted">(opcional)</span></label><input class="input" name="login_customer_id" placeholder="${g ? saved : "Si gestionas desde un MCC"}"></div>
+        </div>
+        <div class="grid g2">
+          <div class="field"><label>Developer token</label><input class="input" name="developer_token" type="password" autocomplete="off" placeholder="${g ? saved : ""}" ${g ? "" : "required"}></div>
+          <div class="field"><label>Client ID (OAuth)</label><input class="input" name="client_id" autocomplete="off" placeholder="${g ? saved : "…apps.googleusercontent.com"}" ${g ? "" : "required"}></div>
+          <div class="field"><label>Client secret</label><input class="input" name="client_secret" type="password" autocomplete="off" placeholder="${g ? saved : ""}" ${g ? "" : "required"}></div>
+          <div class="field"><label>Refresh token</label><input class="input" name="refresh_token" type="password" autocomplete="off" placeholder="${g ? saved : "Con permisos adwords + youtube.upload"}" ${g ? "" : "required"}></div>
+        </div>
+        <div class="field"><label>Nombre comercial</label><input class="input" name="business_name" maxlength="25" value="${gc.business_name || t.brand.name || t.name}" required></div>
+        ${t.brand.logo_path ? "" : html`<div class="banner warn">${ic("image")}<div class="grow">Google exige un logo cuadrado. <a href="#/clientes/${t.id}/marca" style="text-decoration:underline">Súbelo en Marca</a> antes de publicar.</div></div>`}
+        ${cert(g)}
+      </div>
+      <div class="d-foot" style="border-radius:0 0 var(--r) var(--r)">
+        ${g ? html`<button type="button" class="btn ghost danger" data-act="rm-account" data-platform="google" data-id="${t.id}">${ic("trash")} Desconectar</button><div style="flex:1"></div>` : ""}
+        <button class="btn primary" type="submit" data-busy=" Guardando…">${ic("link")} ${g ? "Guardar" : "Conectar Google"}</button>
+      </div>
+    </form>
+  </div>
+  <p class="muted small" style="margin-top:14px">${ic("shield")} Las credenciales se guardan cifradas (AES-256) y nunca se muestran de nuevo.</p>`;
+}
+
+function clientLicenses(d) {
+  const t = d.tenant;
+  const today = new Date();
+  return html`
+  <div class="grid g3">
+    <div class="card span2" style="overflow:hidden">
+      <div class="card-head"><div><h3>Licencias de juego</h3><p>Meta y Google solo aceptan anuncios de casino en los países con licencia vigente.</p></div></div>
+      ${d.licenses.length ? html`<table class="table"><thead><tr><th>Jurisdicción</th><th>Número</th><th class="hide-m">Regulador</th><th>Vence</th><th></th></tr></thead><tbody>
+        ${d.licenses.map((l) => {
+          const exp = l.expires_at ? new Date(l.expires_at) : null;
+          const expired = exp && exp < today;
+          const soon = exp && !expired && exp - today < 30 * 86400e3;
+          return html`<tr style="cursor:default"><td><b>${COUNTRIES[l.jurisdiction] || l.jurisdiction}</b> <span class="muted small">${l.jurisdiction}</span></td><td class="mono">${l.license_number}</td><td class="hide-m">${l.regulator || "—"}</td>
+            <td>${exp ? html`<span class="pill ${expired ? "bad" : soon ? "warn" : "ok"}">${expired ? "Vencida" : exp.toLocaleDateString("es")}</span>` : html`<span class="muted">Sin vencimiento</span>`}</td>
+            <td class="num"><button class="btn ghost sm icon danger" data-act="rm-license" data-id="${t.id}" data-lid="${l.id}" title="Eliminar">${ic("trash")}</button></td></tr>`;
+        })}</tbody></table>`
+      : html`<div class="empty"><div class="e-ic">${ic("license")}</div><h3>Sin licencias</h3><p>Agrega al menos una para poder publicar anuncios de casino en ese país.</p></div>`}
+    </div>
+    <form class="card" data-form="license" data-id="${t.id}">
+      <div class="card-head"><h3>Agregar licencia</h3></div>
+      <div class="card-body stack">
+        <div class="field"><label>Jurisdicción</label>
+          <input class="input" name="jurisdiction" list="jur" placeholder="MX, CO, CA-ON…" required>
+          <datalist id="jur">${Object.entries(COUNTRIES).map(([k, l]) => html`<option value="${k}">${l}</option>`)}</datalist>
+        </div>
+        <div class="field"><label>Número de licencia</label><input class="input" name="license_number" required></div>
+        <div class="field"><label>Regulador</label><input class="input" name="regulator" placeholder="SEGOB, Coljuegos, DGOJ…"></div>
+        <div class="field"><label>Vencimiento</label><input class="input" name="expires_at" type="date"></div>
+        <button class="btn primary" type="submit" data-busy=" Guardando…">${ic("plus")} Agregar</button>
+      </div>
+    </form>
+  </div>`;
+}
+
+function clientAutopilot(d) {
+  const t = d.tenant;
+  const a = Object.assign({ enabled: false, brief: "", countries: [], platforms: ["meta", "google"], language: "es", landing_url: "", daily_budget: 20, currency: "USD", variants: 3, every_days: 7, activate: true }, d.autopilot || {});
+  const connected = d.ad_accounts.map((x) => x.platform);
+  return html`
+  <form data-form="autopilot" data-id="${t.id}" class="stack" style="gap:18px">
+    <div class="auto-hero ${a.enabled ? "on" : ""}">
+      <div class="row" style="justify-content:space-between;align-items:flex-start;gap:20px">
+        <div><h2>${a.enabled ? "El piloto automático está activo" : "Piloto automático"}</h2>
+        <p>${a.enabled ? `Cada ${a.every_days} días crea una campaña nueva con ángulos frescos, la publica${a.activate ? " y la activa" : " en pausa"}, optimiza las variantes y retira la anterior.` : "Actívalo y la plataforma se encarga de todo: crea campañas nuevas, hace los videos, publica, optimiza y renueva los creativos sola."}</p></div>
+        <label class="switch" title="Activar o desactivar"><input type="checkbox" name="enabled" ${a.enabled ? "checked" : ""}><span></span></label>
+      </div>
+      <div class="flow">
+        <div><b>${ic("spark")} Crea</b>Guiones nuevos sin repetir ángulos</div>
+        <div><b>${ic("film")} Produce</b>Videos en 3 formatos</div>
+        <div><b>${ic("send")} Publica</b>${connected.length ? connected.map((p) => (p === "meta" ? "Meta" : "Google")).join(" + ") : "Meta + Google"}</div>
+        <div><b>${ic("trend")} Optimiza</b>Pausa lo que no rinde</div>
+        <div><b>${ic("refresh")} Renueva</b>Cada ${a.every_days} días</div>
+      </div>
+    </div>
+    ${connected.length ? "" : html`<div class="banner warn">${ic("link")}<div class="grow"><b>Conecta al menos una cuenta</b>El piloto necesita Meta o Google conectados para publicar.</div><a class="btn sm" href="#/clientes/${t.id}/cuentas">Conectar</a></div>`}
+    <div class="grid g3">
+      <div class="card span2"><div class="card-head"><div><h3>Qué comunicar</h3><p>La IA usa esto como base y busca ángulos distintos cada vez.</p></div></div>
+        <div class="card-body stack">
+          <div class="field"><label>Brief</label><textarea class="input" name="brief" rows="5" placeholder="${t.kind === "b2b" ? "Ej.: Plataforma de CRM para casinos online. Integración en 7 días, reduce el churn, soporte 24/7. Queremos demos agendadas." : "Ej.: Casino online con ruleta y blackjack en vivo, pagos en 24 h, bono de bienvenida (aplican TyC). Objetivo: registros."}">${a.brief}</textarea></div>
+          <div class="field"><label>Países</label>${chips("countries", a.countries)}</div>
+          <div class="field"><label>URL de destino</label><input class="input" name="landing_url" type="url" value="${a.landing_url}" placeholder="https://…"></div>
+        </div>
+      </div>
+      <div class="card"><div class="card-head"><h3>Presupuesto y ritmo</h3></div>
+        <div class="card-body stack">
+          <div class="field"><label>Presupuesto diario</label><div class="input-group"><input class="input" name="daily_budget" type="number" min="1" step="0.01" value="${a.daily_budget}"><select class="input" name="currency" style="max-width:96px">${CURRENCIES.map((c) => html`<option ${c === a.currency ? "selected" : ""}>${c}</option>`)}</select></div><span class="hint">Por plataforma y por campaña activa.</span></div>
+          <div class="field"><label>Renovar creativos cada</label><select class="input" name="every_days">${[3, 7, 14, 30].map((n) => html`<option value="${n}" ${n === a.every_days ? "selected" : ""}>${n} días</option>`)}</select></div>
+          <div class="field"><label>Variantes por campaña</label><select class="input" name="variants">${[2, 3, 4, 5, 6].map((n) => html`<option value="${n}" ${n === a.variants ? "selected" : ""}>${n} variantes</option>`)}</select></div>
+          <div class="field"><label>Idioma</label><select class="input" name="language">${Object.entries(LANGS).map(([k, l]) => html`<option value="${k}" ${k === a.language ? "selected" : ""}>${l}</option>`)}</select></div>
+          <div class="field"><label>Plataformas</label><div class="row">${["meta", "google"].map((p) => html`<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" name="platforms" value="${p}" ${a.platforms.includes(p) ? "checked" : ""} style="accent-color:var(--gold);width:16px;height:16px">${p === "meta" ? "Meta" : "Google"}</label>`)}</div></div>
+          <label class="row" style="justify-content:space-between;cursor:pointer"><span><b style="font-size:13px">Activar al publicar</b><div class="small muted">Si lo apagas, se publican en pausa.</div></span><span class="switch"><input type="checkbox" name="activate" ${a.activate ? "checked" : ""}><span></span></span></label>
+        </div>
+      </div>
+    </div>
+    <div class="row end"><button class="btn primary" type="submit" data-busy=" Guardando…">${ic("check")} Guardar piloto automático</button></div>
+  </form>`;
+}
+
+async function clientCampaigns(d) {
+  const camps = await GET(`/v1/campaigns?tenant_id=${d.tenant.id}`);
+  return html`<div class="card" style="overflow:hidden">${camps.length ? html`
+    <table class="table"><thead><tr><th>Campaña</th><th>Estado</th><th class="hide-m">Plataformas</th><th>Países</th><th>Creada</th></tr></thead><tbody>
+    ${camps.map((c) => html`<tr data-href="#/campanas/${c.id}"><td class="t-main">${c.name}</td><td>${pill(c.status)}</td><td class="hide-m">${platTags(c.platforms)}</td><td>${c.countries.join(", ")}</td><td class="muted small">${ago(c.created_at)}</td></tr>`)}
+    </tbody></table>` : html`<div class="empty"><div class="e-ic">${ic("mega")}</div><h3>Sin campañas</h3><p>Crea la primera para este cliente.</p><button class="btn primary" data-act="new-campaign" data-tenant="${d.tenant.id}">${ic("plus")} Nueva campaña</button></div>`}</div>`;
+}
+
+// ───────────────────────── vista: piloto automático ─────────────────────────
+async function viewAutopilot() {
+  setPage({ title: "Piloto automático" });
+  setContent(skeleton());
+  const tenants = await loadTenants(true);
+  const on = tenants.filter((t) => t.autopilot);
+  setContent(html`
+    <div class="auto-hero ${on.length ? "on" : ""}" style="margin-bottom:22px">
+      <h2>${on.length ? `Trabajando para ${on.length} cliente${on.length > 1 ? "s" : ""}` : "Deja que la plataforma trabaje sola"}</h2>
+      <p>Con el piloto activo, ZENTRIX crea campañas nuevas cada cierto tiempo con ángulos que todavía no ha usado, produce los videos, los publica en Meta y Google, pausa las variantes que rinden peor y retira la campaña anterior para no duplicar gasto.</p>
+      <div class="flow">
+        <div><b>${ic("spark")} Crea</b>La IA propone ángulos nuevos</div>
+        <div><b>${ic("shield")} Revisa</b>Valida contenido y permisos</div>
+        <div><b>${ic("film")} Produce</b>9:16, 1:1 y 16:9</div>
+        <div><b>${ic("send")} Publica</b>Directo a tus cuentas</div>
+        <div><b>${ic("trend")} Optimiza</b>Concentra en lo que funciona</div>
+      </div>
+    </div>
+    <div class="card" style="overflow:hidden">
+      <div class="card-head"><h3>Clientes</h3></div>
+      ${tenants.length ? tenants.map((t) => html`
+        <a class="list-item" href="#/clientes/${t.id}/piloto">
+          ${avatar(t)}
+          <div style="flex:1;min-width:0"><div class="row" style="gap:8px"><b>${t.name}</b>${kindPill(t.kind)}</div><div class="small muted">${t.ad_accounts ? `${t.ad_accounts} cuenta(s) conectada(s)` : "Sin cuentas conectadas"}</div></div>
+          ${t.autopilot ? html`<span class="pill ok live"><span class="dot"></span>Activo</span>` : html`<span class="pill">Apagado</span>`}
+          ${ic("chev")}
+        </a>`) : html`<div class="empty"><div class="e-ic">${ic("zap")}</div><h3>Primero crea un cliente</h3><p>El piloto automático se configura por cliente.</p><button class="btn primary" data-act="new-client">${ic("plus")} Nuevo cliente</button></div>`}
+    </div>`);
+}
+
+// ───────────────────────── vista: ajustes ─────────────────────────
+async function viewSettings() {
+  setPage({ title: "Ajustes" });
+  setContent(skeleton());
+  const s = await GET("/v1/settings");
+  const k = s.anthropic_api_key;
+  const theme = store.get("zx-theme") || "auto";
+  setContent(html`
+  <div class="grid g3">
+    <div class="card span2">
+      <div class="card-head"><div class="platform"><div class="logo" style="background:linear-gradient(135deg,#d97757,#c15f3c)">${ic("spark")}</div><div><h3>Inteligencia artificial · Claude</h3><p>Escribe los guiones, los textos y corrige lo que no pasa la revisión.</p></div></div><div class="spacer"></div>${k.configured ? html`<span class="pill ok">${ic("check")} Conectada</span>` : html`<span class="pill warn">No conectada</span>`}</div>
+      <div class="card-body stack">
+        ${k.configured ? html`
+          <div class="row" style="justify-content:space-between;padding:12px 14px;border-radius:10px;background:var(--panel-2);border:1px solid var(--line)">
+            <div><div class="mono">${k.hint}</div><div class="small muted">Actualizada ${ago(k.updated_at)}</div></div>
+            <div class="row"><button class="btn sm" data-act="verify-key" data-busy=" Probando…">${ic("check")} Probar</button><button class="btn sm ghost danger" data-act="rm-key">${ic("trash")} Quitar</button></div>
+          </div>` : html`<div class="banner info">${ic("info")}<div class="grow">Sin clave, los guiones se generan con plantillas básicas. Para creativos de verdad, crea una clave en <a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener noreferrer" style="text-decoration:underline">platform.claude.com → API Keys</a> (necesita saldo en Billing).</div></div>`}
+        <form class="stack" data-form="claude-key">
+          <div class="field"><label>${k.configured ? "Reemplazar clave" : "Clave de API"}</label>
+            <div class="input-group"><input class="input" name="key" type="password" autocomplete="off" placeholder="sk-ant-api03-…" required><button class="btn primary" type="submit" data-busy=" Verificando…">${ic("key")} Guardar</button></div>
+            <span class="hint">Se verifica antes de guardarse y queda cifrada en la base de datos. Empieza por <span class="mono">sk-ant-api03-</span>.</span>
+          </div>
+        </form>
+      </div>
+    </div>
+    <div class="stack">
+      <div class="card card-pad stack">
+        <div class="label">Apariencia</div>
+        <div class="seg">${[["auto", "Automático"], ["dark", "Oscuro"], ["light", "Claro"]].map(([v, l]) => html`<button class="${theme === v ? "on" : ""}" data-act="set-theme" data-v="${v}">${l}</button>`)}</div>
+      </div>
+      <div class="card card-pad stack">
+        <div class="label">Sesión</div>
+        <p class="small muted" style="margin:0">Tu clave de acceso se guarda solo en este navegador.</p>
+        <button class="btn" data-act="logout">${ic("logout")} Cerrar sesión</button>
+      </div>
+    </div>
+  </div>`);
+}
+
+// ───────────────────────── overlays ─────────────────────────
+function openOverlay(content, center) {
+  closeOverlay();
+  const el = document.createElement("div");
+  el.className = "overlay" + (center ? " center" : "");
+  el.id = "overlay";
+  el.innerHTML = out(content);
+  el.addEventListener("mousedown", (e) => { if (e.target === el) closeOverlay(); });
+  document.body.appendChild(el);
+  document.body.style.overflow = "hidden";
+  setTimeout(() => $("input:not([type=hidden]),textarea,select", el)?.focus(), 60);
+  return el;
+}
+function closeOverlay() { $("#overlay")?.remove(); document.body.style.overflow = ""; }
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeOverlay(); });
+
+function confirmBox(title, msg, okLabel = "Confirmar", danger = true) {
+  return new Promise((resolve) => {
+    const el = openOverlay(html`<div class="modal"><div class="d-head"><div><h2>${title}</h2></div></div><div class="d-body"><p style="margin:0;color:var(--text-2)">${msg}</p></div>
+      <div class="d-foot"><button class="btn" data-x="0">Cancelar</button><button class="btn ${danger ? "danger" : "primary"}" data-x="1">${okLabel}</button></div></div>`, true);
+    el.addEventListener("click", (e) => { const b = e.target.closest("[data-x]"); if (b) { closeOverlay(); resolve(b.dataset.x === "1"); } });
+  });
+}
+
+function openNewClient() {
+  openOverlay(html`<form class="modal" data-form="new-client">
+    <div class="d-head"><div><h2>Nuevo cliente</h2><p>Podrás completar la marca y las cuentas después.</p></div><div class="spacer"></div><button type="button" class="btn ghost icon" data-act="close">${ic("x")}</button></div>
+    <div class="d-body">
+      <div class="field"><label>Nombre</label><input class="input" name="name" placeholder="Ej.: Royal Casino, CasinoTech Solutions" required></div>
+      <div class="field"><label>Tipo</label>${kindChoice("kind", "b2b")}</div>
+    </div>
+    <div class="d-foot"><button type="button" class="btn" data-act="close">Cancelar</button><button class="btn primary" type="submit" data-busy=" Creando…">Crear cliente</button></div>
+  </form>`, true);
+}
+
+async function openNewCampaign(tenantId) {
+  const tenants = await loadTenants(true);
+  if (!tenants.length) {
+    toast("Primero crea un cliente", "info");
+    location.hash = "#/clientes?nuevo";
+    return;
+  }
+  const sel = tenantId || S.lastTenant || tenants[0].id;
+  openOverlay(html`<form class="drawer" data-form="new-campaign">
+    <div class="d-head"><div><h2>Nueva campaña</h2><p>Escribe qué quieres comunicar; la IA hace guiones, videos y textos.</p></div><div class="spacer"></div><button type="button" class="btn ghost icon" data-act="close">${ic("x")}</button></div>
+    <div class="d-body">
+      <div class="grid g2">
+        <div class="field"><label>Cliente</label><select class="input" name="tenant_id" required>${tenants.map((t) => html`<option value="${t.id}" ${t.id === sel ? "selected" : ""}>${t.name}${t.kind === "b2b" ? " · B2B" : ""}</option>`)}</select></div>
+        <div class="field"><label>Nombre de la campaña</label><input class="input" name="name" placeholder="Ej.: Lanzamiento diciembre" required></div>
+      </div>
+      <div class="field"><label>Brief</label><textarea class="input" name="brief" rows="5" required placeholder="Qué vendes, a quién, qué lo hace especial y qué quieres lograr (registros, demos, visitas…)."></textarea><span class="hint">Cuanto más concreto, mejores guiones.</span></div>
+      <div class="field"><label>Países</label>${chips("countries", ["MX"])}</div>
+      <div class="field"><label>URL de destino</label><input class="input" name="landing_url" type="url" placeholder="https://…" required></div>
+      <div class="grid g2">
+        <div class="field"><label>Presupuesto diario</label><div class="input-group"><input class="input" name="daily_budget" type="number" min="1" step="0.01" value="20" required><select class="input" name="currency" style="max-width:96px">${CURRENCIES.map((c) => html`<option>${c}</option>`)}</select></div></div>
+        <div class="field"><label>Idioma</label><select class="input" name="language">${Object.entries(LANGS).map(([k, l]) => html`<option value="${k}">${l}</option>`)}</select></div>
+      </div>
+      <div class="grid g2">
+        <div class="field"><label>Plataformas</label><div class="row" style="height:40px">${["meta", "google"].map((p) => html`<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" name="platforms" value="${p}" checked style="accent-color:var(--gold);width:16px;height:16px">${p === "meta" ? "Meta" : "Google"}</label>`)}</div></div>
+        <div class="field"><label>Variantes: <b data-out="variants">3</b></label><input type="range" name="variants" min="1" max="6" value="3" data-range="variants"></div>
+      </div>
+      <div class="field"><label>Modo</label>
+        <div class="stack" style="gap:10px">
+          <label class="choice on"><input type="radio" name="mode" value="review" checked><div class="ic">${ic("eye")}</div><div><b>Revisar antes de publicar</b><span>Te avisa cuando los videos estén listos y publicas con un clic.</span></div></label>
+          <label class="choice"><input type="radio" name="mode" value="paused"><div class="ic">${ic("pause")}</div><div><b>Publicar en pausa</b><span>Crea todo en Meta y Google, pero no gasta hasta que lo actives.</span></div></label>
+          <label class="choice"><input type="radio" name="mode" value="auto"><div class="ic">${ic("zap")}</div><div><b>Automático</b><span>Publica y activa los anuncios en cuanto estén listos. Empieza a invertir.</span></div></label>
+        </div>
+      </div>
+    </div>
+    <div class="d-foot"><button type="button" class="btn" data-act="close">Cancelar</button><button class="btn primary" type="submit" data-busy=" Creando…">${ic("spark")} Crear campaña</button></div>
+  </form>`);
+}
+
+// ───────────────────────── chips ─────────────────────────
+function chipsSync(box) {
+  const vals = $$(".chip", box).map((c) => c.dataset.v);
+  $("input[type=hidden]", box).value = vals.join(",");
+  const inp = $("[data-chip-input]", box);
+  inp.placeholder = vals.length ? "" : "Escribe un código y Enter (MX, CO, CA-ON…)";
+}
+function chipsAdd(box, v) {
+  v = String(v || "").trim().toUpperCase();
+  if (!v || !/^[A-Z]{2}(-[A-Z0-9]{1,3})?$/.test(v)) { if (v) toast(`"${v}" no es un código válido (ej.: MX, CA-ON)`, "bad"); return; }
+  if ($$(".chip", box).some((c) => c.dataset.v === v)) return;
+  $("[data-chip-input]", box).insertAdjacentHTML("beforebegin", out(chip(v)));
+  chipsSync(box);
+}
+
+// ───────────────────────── acciones ─────────────────────────
+const ACT = {
+  "logout": () => logout(),
+  "reload": () => route(),
+  "close": () => closeOverlay(),
+  "new-campaign": (el) => openNewCampaign(el.dataset.tenant),
+  "new-client": () => openNewClient(),
+  "theme": () => {
+    const order = ["auto", "dark", "light"];
+    const next = order[(order.indexOf(store.get("zx-theme") || "auto") + 1) % 3];
+    store.set("zx-theme", next); applyTheme(next); updateThemeLabel();
+  },
+  "set-theme": (el) => { store.set("zx-theme", el.dataset.v); applyTheme(el.dataset.v); updateThemeLabel(); $$("[data-act=set-theme]").forEach((b) => b.classList.toggle("on", b === el)); },
+  "camp-filter": (el) => { S.campFilter = el.dataset.v; S.renderCampaigns?.(); },
+  "chip-add": (el) => chipsAdd(el.closest(".stack").querySelector("[data-chips]"), el.dataset.v),
+  "chip-rm": (el) => { const box = el.closest("[data-chips]"); el.closest(".chip").remove(); chipsSync(box); },
+  "fmt": (el) => {
+    const media = el.closest(".v-media");
+    const v = $("video", media);
+    v.pause(); v.src = el.dataset.src; v.poster = el.dataset.poster;
+    media.className = "v-media f" + el.dataset.f;
+    $(".v-dl", media).href = el.dataset.src;
+    $$("button", el.parentElement).forEach((b) => b.classList.toggle("on", b === el));
+  },
+  "approve": (el) => busy(el, async () => { await api("POST", `/v1/campaigns/${el.dataset.id}/approve`); toast("Aprobada. Publicando…"); route(); }),
+  "retry": (el) => busy(el, async () => { await api("POST", `/v1/campaigns/${el.dataset.id}/retry`); toast("Campaña reenviada"); route(); }),
+  "activate": async (el) => {
+    if (!(await confirmBox("¿Activar los anuncios?", "Empezarán a mostrarse y a consumir el presupuesto diario en las plataformas.", "Activar", false))) return;
+    busy(el, async () => { const r = await api("POST", `/v1/campaigns/${el.dataset.id}/activate`); reportPlatforms(r, "activados"); route(); });
+  },
+  "pause": (el) => busy(el, async () => { const r = await api("POST", `/v1/campaigns/${el.dataset.id}/pause`); reportPlatforms(r, "pausados"); route(); }),
+  "verify-key": (el) => busy(el, async () => { await api("POST", "/v1/settings/verify"); toast("La clave funciona correctamente"); }),
+  "rm-key": async () => {
+    if (!(await confirmBox("¿Quitar la clave de Claude?", "Los guiones se generarán con plantillas hasta que agregues otra.", "Quitar"))) return;
+    await api("DELETE", "/v1/settings/anthropic_api_key"); toast("Clave eliminada"); route();
+  },
+  "rm-license": async (el) => {
+    if (!(await confirmBox("¿Eliminar licencia?", "Las campañas en esa jurisdicción quedarán bloqueadas.", "Eliminar"))) return;
+    await api("DELETE", `/v1/tenants/${el.dataset.id}/licenses/${el.dataset.lid}`); toast("Licencia eliminada"); route();
+  },
+  "rm-account": async (el) => {
+    const p = el.dataset.platform === "meta" ? "Meta" : "Google";
+    if (!(await confirmBox(`¿Desconectar ${p}?`, "Se borran las credenciales guardadas. Los anuncios ya publicados no se tocan.", "Desconectar"))) return;
+    await api("DELETE", `/v1/tenants/${el.dataset.id}/ad-accounts/${el.dataset.platform}`); toast(`${p} desconectado`); route();
+  },
+  "rm-bg": async (el) => {
+    const b = S.client.tenant.brand;
+    const i = +el.dataset.i;
+    b.backgrounds = (b.backgrounds || []).filter((_, j) => j !== i);
+    b.background_urls = (b.background_urls || []).filter((_, j) => j !== i);
+    await saveBrand(el.dataset.id); route();
+  },
+  "rm-music": async (el) => { const b = S.client.tenant.brand; delete b.music_path; delete b.music_url; await saveBrand(el.dataset.id); route(); },
+};
+
+function reportPlatforms(r, verb) {
+  const errs = Object.entries(r || {}).filter(([, v]) => String(v).startsWith("error"));
+  if (errs.length) toast(errs.map(([k, v]) => `${k}: ${v}`).join(" · "), "bad");
+  else toast(`Anuncios ${verb}`);
+}
+
+async function saveBrand(id) {
+  const t = S.client.tenant;
+  await api("PATCH", `/v1/tenants/${id}`, { name: t.name, kind: t.kind, brand: t.brand });
+  S.tenants = null;
+}
+
+// ───────────────────────── formularios ─────────────────────────
+const fd = (form) => new FormData(form);
+const FORMS = {
+  async login(form) {
+    const key = fd(form).get("key").trim();
+    S.key = key;
+    const res = await fetch("/v1/overview", { headers: { "X-API-Key": key } });
+    if (res.status === 401) { S.key = ""; return viewLogin("Clave incorrecta"); }
+    if (!res.ok) { S.key = ""; return viewLogin(`El servidor respondió ${res.status}`); }
+    store.set("zx-key", key);
+    renderShell();
+    route();
+  },
+  async "new-client"(form) {
+    const f = fd(form);
+    const t = await api("POST", "/v1/tenants", { name: f.get("name"), kind: f.get("kind"), brand: { name: f.get("name") } });
+    S.tenants = null;
+    closeOverlay();
+    toast("Cliente creado");
+    location.hash = `#/clientes/${t.id}/marca`;
+  },
+  async brand(form) {
+    const f = fd(form);
+    const t = S.client.tenant;
+    t.name = f.get("name");
+    t.kind = f.get("kind");
+    Object.assign(t.brand, { name: f.get("brand_name") || t.name, primary_color: f.get("primary_color"), secondary_color: f.get("secondary_color"), tone: f.get("tone"), about: f.get("about") });
+    await saveBrand(form.dataset.id);
+    toast("Marca guardada");
+    route();
+  },
+  async account(form) {
+    const f = fd(form);
+    const p = form.dataset.platform;
+    const id = form.dataset.id;
+    const certified = (f.get("certified_countries") || "").split(",").filter(Boolean);
+    let body;
+    if (p === "meta") {
+      const token = f.get("access_token").trim();
+      body = { external_id: f.get("external_id").trim(), config: { page_id: f.get("page_id").trim(), ...(f.get("instagram_user_id").trim() ? { instagram_user_id: f.get("instagram_user_id").trim() } : {}) }, certified_countries: certified };
+      if (token) body.credentials = { access_token: token };
+    } else {
+      const t = S.client.tenant;
+      const creds = ["developer_token", "client_id", "client_secret", "refresh_token"].map((k) => [k, f.get(k).trim()]);
+      const filled = creds.filter(([, v]) => v).length;
+      if (filled && filled < 4) throw new Error("Completa las 4 credenciales de Google (o deja las 4 vacías para conservar las guardadas)");
+      body = {
+        external_id: f.get("external_id").trim(),
+        config: { business_name: f.get("business_name").trim(), ...(t.brand.logo_path ? { logo_path: "/data/assets/" + t.brand.logo_path } : {}) },
+        certified_countries: certified,
+      };
+      if (filled === 4) {
+        body.credentials = Object.fromEntries(creds);
+        const mcc = f.get("login_customer_id").trim();
+        if (mcc) body.credentials.login_customer_id = mcc;
+      }
+    }
+    await api("PUT", `/v1/tenants/${id}/ad-accounts/${p}`, body);
+    toast(`${p === "meta" ? "Meta" : "Google"} conectado`);
+    S.tenants = null;
+    route();
+  },
+  async license(form) {
+    const f = fd(form);
+    const exp = f.get("expires_at");
+    await api("POST", `/v1/tenants/${form.dataset.id}/licenses`, {
+      jurisdiction: f.get("jurisdiction"), license_number: f.get("license_number"), regulator: f.get("regulator"),
+      expires_at: exp ? new Date(exp + "T23:59:59Z").toISOString() : null,
+    });
+    toast("Licencia agregada");
+    route();
+  },
+  async autopilot(form) {
+    const f = fd(form);
+    const cfg = {
+      enabled: f.get("enabled") === "on", brief: f.get("brief").trim(),
+      countries: (f.get("countries") || "").split(",").filter(Boolean), platforms: f.getAll("platforms"),
+      language: f.get("language"), landing_url: f.get("landing_url").trim(), daily_budget: parseFloat(f.get("daily_budget")) || 0,
+      currency: f.get("currency"), variants: +f.get("variants"), every_days: +f.get("every_days"), activate: f.get("activate") === "on",
+    };
+    if (cfg.enabled && !cfg.platforms.length) throw new Error("Elige al menos una plataforma");
+    await api("PUT", `/v1/tenants/${form.dataset.id}/autopilot`, cfg);
+    S.tenants = null;
+    toast(cfg.enabled ? "Piloto automático activado: la primera campaña empezará en unos minutos" : "Piloto automático guardado");
+    route();
+  },
+  async "claude-key"(form) {
+    await api("PUT", "/v1/settings", { anthropic_api_key: fd(form).get("key").trim() });
+    toast("Clave verificada y guardada");
+    route();
+  },
+  async "new-campaign"(form) {
+    const f = fd(form);
+    const mode = f.get("mode");
+    const countries = (f.get("countries") || "").split(",").filter(Boolean);
+    if (!countries.length) throw new Error("Agrega al menos un país");
+    const platforms = f.getAll("platforms");
+    if (!platforms.length) throw new Error("Elige al menos una plataforma");
+    const c = await api("POST", "/v1/campaigns", {
+      tenant_id: f.get("tenant_id"), name: f.get("name").trim(), brief: f.get("brief").trim(), countries, platforms,
+      language: f.get("language"), landing_url: f.get("landing_url").trim(), daily_budget: parseFloat(f.get("daily_budget")),
+      currency: f.get("currency"), variants: +f.get("variants"), auto_publish: mode !== "review", activate_on_publish: mode === "auto",
+    });
+    S.lastTenant = f.get("tenant_id");
+    closeOverlay();
+    toast("Campaña creada. La IA ya está trabajando.");
+    location.hash = `#/campanas/${c.id}`;
+  },
+};
+
+// ───────────────────────── eventos globales ─────────────────────────
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("[data-act]");
+  if (a && ACT[a.dataset.act]) {
+    e.preventDefault();
+    Promise.resolve(ACT[a.dataset.act](a, e)).catch((err) => toast(err.message, "bad"));
+    return;
+  }
+  const row = e.target.closest("tr[data-href]");
+  if (row && !e.target.closest("button,a")) location.hash = row.dataset.href;
+  const box = e.target.closest(".chips");
+  if (box && e.target === box) $("[data-chip-input]", box).focus();
+});
+
+document.addEventListener("submit", (e) => {
+  const form = e.target.closest("form[data-form]");
+  if (!form || !FORMS[form.dataset.form]) return;
+  e.preventDefault();
+  // un chip a medio escribir también cuenta
+  $$("[data-chip-input]", form).forEach((inp) => { if (inp.value.trim()) { chipsAdd(inp.closest("[data-chips]"), inp.value); inp.value = ""; } });
+  const btn = e.submitter || $("button[type=submit]", form);
+  busy(btn, () => FORMS[form.dataset.form](form)).catch((err) => toast(err.message, "bad"));
+});
+
+document.addEventListener("keydown", (e) => {
+  const inp = e.target.closest?.("[data-chip-input]");
+  if (!inp) return;
+  if (e.key === "Enter" || e.key === "," || e.key === " ") {
+    e.preventDefault();
+    chipsAdd(inp.closest("[data-chips]"), inp.value);
+    inp.value = "";
+  } else if (e.key === "Backspace" && !inp.value) {
+    const last = $$(".chip", inp.closest("[data-chips]")).pop();
+    if (last) { last.remove(); chipsSync(inp.closest("[data-chips]")); }
+  }
+});
+
+document.addEventListener("change", async (e) => {
+  const t = e.target;
+  if (t.matches(".choice input[type=radio]")) {
+    $$(`input[name="${t.name}"]`, t.form || document).forEach((r) => r.closest(".choice").classList.toggle("on", r.checked));
+  }
+  if (t.matches("input[type=color]")) t.nextElementSibling.textContent = t.value;
+  if (t.matches("[data-change=camp-tenant]")) { S.campTenant = t.value; S.renderCampaigns?.(); }
+  if (t.matches("[data-upload]")) {
+    const files = [...t.files];
+    if (!files.length) return;
+    const id = t.dataset.id;
+    const kind = t.dataset.upload;
+    const b = S.client.tenant.brand;
+    try {
+      toast(files.length > 1 ? `Subiendo ${files.length} archivos…` : "Subiendo…", "info");
+      for (const file of files) {
+        const form = new FormData();
+        form.append("file", file);
+        const r = await api("POST", `/v1/tenants/${id}/assets`, form);
+        if (kind === "logo") { b.logo_path = r.relative; b.logo_url = r.url; }
+        else if (kind === "music") { b.music_path = r.relative; b.music_url = r.url; }
+        else { (b.backgrounds ||= []).push(r.relative); (b.background_urls ||= []).push(r.url); }
+      }
+      await saveBrand(id);
+      // Google Demand Gen usa el logo de la marca: mantenerlo sincronizado.
+      const g = kind === "logo" && S.client.ad_accounts.find((a) => a.platform === "google");
+      if (g) await api("PUT", `/v1/tenants/${id}/ad-accounts/google`, { external_id: g.external_id, config: { ...(g.config || {}), logo_path: "/data/assets/" + b.logo_path }, certified_countries: g.certified_countries });
+      toast("Archivo guardado");
+      route();
+    } catch (err) { toast(err.message, "bad"); }
+  }
+});
+
+document.addEventListener("input", (e) => {
+  const r = e.target.closest?.("[data-range]");
+  if (r) $(`[data-out="${r.dataset.range}"]`).textContent = r.value;
+});
+
+document.addEventListener("dragover", (e) => { const d = e.target.closest?.(".drop"); if (d) { e.preventDefault(); d.classList.add("over"); } });
+document.addEventListener("dragleave", (e) => e.target.closest?.(".drop")?.classList.remove("over"));
+document.addEventListener("drop", (e) => {
+  const d = e.target.closest?.(".drop");
+  if (!d) return;
+  e.preventDefault();
+  d.classList.remove("over");
+  const inp = $("input[type=file]", d);
+  inp.files = e.dataTransfer.files;
+  inp.dispatchEvent(new Event("change", { bubbles: true }));
+});
+
+window.addEventListener("hashchange", route);
+route();

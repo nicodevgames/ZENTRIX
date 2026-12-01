@@ -41,6 +41,7 @@ services:
   orchestrator:
     build: ./services/orchestrator
     restart: unless-stopped
+    user: "1000:1000"
     # Solo localhost por defecto: Docker se salta ufw, así que no se expone a internet.
     # Accede por túnel SSH o pon un proxy HTTPS (Caddy/Nginx) delante.
     ports: ["${BIND_ADDR:-127.0.0.1}:8080:8080"]
@@ -57,10 +58,12 @@ services:
       WORKERS: ${WORKERS:-4}
       OPTIMIZE_INTERVAL_MIN: ${OPTIMIZE_INTERVAL_MIN:-60}
     volumes:
-      - media:/data:ro
+      - media:/data
     depends_on:
       postgres:
         condition: service_healthy
+      media-init:
+        condition: service_completed_successfully
 
   compliance:
     build: ./services/compliance
@@ -109,6 +112,22 @@ services:
       <<: *pyenv
       SANDBOX_PLATFORM: google
 
+  # HTTPS automático (Let's Encrypt) para abrir el panel desde el navegador:
+  #   DOMAIN=tu-dominio.com  (o <ip-con-guiones>.sslip.io)
+  #   docker compose --profile https up -d
+  caddy:
+    image: caddy:2.8-alpine
+    profiles: ["https"]
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    command: caddy reverse-proxy --from ${DOMAIN:-localhost} --to orchestrator:8080
+    volumes:
+      - caddy:/data
+    depends_on: [orchestrator]
+
 volumes:
   pgdata:
   media:
+  caddy:

@@ -4,3 +4,5 @@ __pycache__/
 .venv/
 /data/
 *.mp4
+services/orchestrator/orchestrator
+services/compliance/compliance

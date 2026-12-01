@@ -95,3 +95,11 @@ func TestExpiredLicense(t *testing.T) {
 		t.Fatal("una licencia vencida no debe contar")
 	}
 }
+
+func TestB2BSkipsGamblingRules(t *testing.T) {
+	cr := &Creative{Headline: "El software que tu casino necesita", Disclaimer: ""}
+	r := mustRules(t).Check(CheckRequest{Kind: "b2b", Countries: []string{"MX", "ZZ"}, Platforms: []string{"meta"}, Creative: cr, AgeMin: 18}, now)
+	if !r.Approved {
+		t.Fatalf("B2B no requiere licencia ni avisos: %+v", r.Violations)
+	}
+}
