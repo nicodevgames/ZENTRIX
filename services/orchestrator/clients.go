@@ -73,9 +73,10 @@ func truncate(s string, n int) string {
 // ---------- contratos ----------
 
 type Scene struct {
-	Text      string  `json:"text"`
-	Visual    string  `json:"visual"`
-	DurationS float64 `json:"duration_s"`
+	Text       string  `json:"text"`
+	Visual     string  `json:"visual"`
+	StockQuery string  `json:"stock_query,omitempty"` // palabras clave en inglés para buscar clips de stock
+	DurationS  float64 `json:"duration_s"`
 }
 
 // Script es lo que genera creative-ai por cada variante.
@@ -102,6 +103,8 @@ type ScriptsRequest struct {
 	RequiredDisclaimers map[string][]string `json:"required_disclaimers"`
 	LandingURL          string              `json:"landing_url"`
 	AnthropicAPIKey     string              `json:"anthropic_api_key,omitempty"`
+	Goal                string              `json:"goal"`
+	Insights            *Insights           `json:"insights,omitempty"`
 }
 
 type ScriptsResponse struct {
@@ -168,6 +171,22 @@ type RenderRequest struct {
 	AgeBadge   string          `json:"age_badge"`
 	Disclaimer string          `json:"disclaimer"`
 	Language   string          `json:"language"`
+	TTS        *TTSConfig      `json:"tts,omitempty"`
+	PexelsKey  string          `json:"pexels_api_key,omitempty"`
+}
+
+type TTSConfig struct {
+	Provider string `json:"provider"` // elevenlabs
+	APIKey   string `json:"api_key"`
+	VoiceID  string `json:"voice_id"`
+}
+
+// Insights: lo que la IA debe aprender de campañas anteriores del mismo cliente.
+type Insights struct {
+	Goal    string      `json:"goal"`
+	Winners []AngleStat `json:"winners"`
+	Losers  []AngleStat `json:"losers"`
+	Tested  []string    `json:"tested"`
 }
 
 type VideoFile struct {
@@ -200,6 +219,7 @@ type PublishCampaign struct {
 	LandingURL       string   `json:"landing_url"`
 	Language         string   `json:"language"`
 	Activate         bool     `json:"activate"`
+	Goal             string   `json:"goal"`
 }
 
 type AccountRef struct {

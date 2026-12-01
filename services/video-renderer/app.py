@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import re
@@ -15,6 +17,7 @@ import shutil
 import subprocess
 import tempfile
 import textwrap
+import time
 from pathlib import Path
 
 import httpx
@@ -41,6 +44,7 @@ app = FastAPI(title="ZENTRIX video-renderer")
 class Scene(BaseModel):
     text: str
     visual: str = ""
+    stock_query: str = ""
     duration_s: float = 3.0
 
 
@@ -60,6 +64,8 @@ class RenderRequest(BaseModel):
     age_badge: str = "18+"
     disclaimer: str = ""
     language: str = "es"
+    tts: dict | None = None        # {"provider": "elevenlabs", "api_key": "...", "voice_id": "..."}
+    pexels_api_key: str = ""       # clips de stock por escena
 
 
 # ---------- utilidades ----------
@@ -116,24 +122,95 @@ def _wrap(text: str, width_px: int, font_px: int) -> str:
     return "\n".join(textwrap.wrap(text, chars)) or " "
 
 
-def _tts(text: str, out: Path) -> Path | None:
-    if TTS_PROVIDER != "elevenlabs" or not text.strip():
+DEFAULT_VOICE = "21m00Tcm4TlvDq8ikWAM"  # voz multilingüe de la biblioteca de ElevenLabs
+ELEVENLABS_URL = os.getenv("ELEVENLABS_URL", "https://api.elevenlabs.io")
+PEXELS_URL = os.getenv("PEXELS_URL", "https://api.pexels.com")
+
+
+def _tts(text: str, out: Path, cfg: dict | None = None) -> Path | None:
+    """Voz en off. La clave llega desde el panel (Integraciones); el .env queda como respaldo."""
+    cfg = cfg or {}
+    key = cfg.get("api_key") or (os.getenv("ELEVENLABS_API_KEY") if TTS_PROVIDER == "elevenlabs" else "")
+    voice = cfg.get("voice_id") or ELEVENLABS_VOICE or DEFAULT_VOICE
+    if not key or not text.strip():
         return None
-    key = os.getenv("ELEVENLABS_API_KEY")
-    if not key or not ELEVENLABS_VOICE:
-        log.warning("TTS elevenlabs sin ELEVENLABS_API_KEY / ELEVENLABS_VOICE_ID; se omite la voz")
+    try:
+        r = httpx.post(
+            f"{ELEVENLABS_URL}/v1/text-to-speech/{voice}",
+            headers={"xi-api-key": key, "accept": "audio/mpeg"},
+            json={"text": text, "model_id": ELEVENLABS_MODEL},
+            timeout=120,
+        )
+    except httpx.HTTPError as e:
+        log.error("TTS sin conexión: %s", e)
         return None
-    r = httpx.post(
-        f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE}",
-        headers={"xi-api-key": key, "accept": "audio/mpeg"},
-        json={"text": text, "model_id": ELEVENLABS_MODEL},
-        timeout=120,
-    )
     if r.status_code != 200:
         log.error("TTS falló %s: %s", r.status_code, r.text[:300])
         return None
     out.write_bytes(r.content)
     return out
+
+
+ORIENTATION = {"9x16": "portrait", "16x9": "landscape", "1x1": "square"}
+
+
+def _pexels_search(query: str, orient: str, key: str, cache: Path) -> list[dict]:
+    """Resultados de búsqueda en caché 7 días: Pexels limita ~200 búsquedas por hora."""
+    idx = cache / f"q-{hashlib.sha1(f'{query}|{orient}'.encode()).hexdigest()[:16]}.json"
+    if idx.exists() and time.time() - idx.stat().st_mtime < 7 * 86400:
+        try:
+            return json.loads(idx.read_text())
+        except ValueError:
+            pass
+    r = httpx.get(f"{PEXELS_URL}/videos/search", params={"query": query, "orientation": orient, "size": "medium", "per_page": 8},
+                  headers={"Authorization": key}, timeout=30)
+    if r.status_code != 200:
+        log.warning("Pexels %s: %s", r.status_code, r.text[:200])
+        return []
+    videos = []
+    for v in r.json().get("videos", []):
+        files = [f for f in v.get("video_files", []) if f.get("file_type") == "video/mp4" and f.get("link")]
+        if files:
+            files.sort(key=lambda f: (min(f.get("width") or 0, f.get("height") or 0) < 540,
+                                      abs(min(f.get("width") or 0, f.get("height") or 0) - 1080)))
+            videos.append({"id": v.get("id"), "duration": v.get("duration", 0), "link": files[0]["link"]})
+    idx.write_text(json.dumps(videos))
+    return videos
+
+
+def _stock_clip(query: str, fmt: str, key: str, seed: str, min_dur: float) -> Path | None:
+    """Clip de Pexels para la escena. Búsquedas y descargas quedan en MEDIA_DIR/cache/stock."""
+    query = (query or "").strip().lower()
+    if not key or not query:
+        return None
+    orient = ORIENTATION.get(fmt, "landscape")
+    cache = MEDIA_DIR / "cache" / "stock"
+    cache.mkdir(parents=True, exist_ok=True)
+    try:
+        videos = _pexels_search(query, orient, key, cache)
+        long_enough = [v for v in videos if v["duration"] >= min_dur] or videos
+        if not long_enough:
+            return None
+        # variantes distintas → clips distintos para la misma búsqueda
+        v = long_enough[int(hashlib.sha1(seed.encode()).hexdigest(), 16) % len(long_enough)]
+        dst = cache / f"v-{v['id']}-{orient}.mp4"
+        if dst.exists() and dst.stat().st_size > 10_000:
+            return dst
+        tmp = dst.with_suffix(".part")
+        with httpx.stream("GET", v["link"], timeout=120, follow_redirects=True) as resp:
+            resp.raise_for_status()
+            size = 0
+            with open(tmp, "wb") as fh:
+                for chunk in resp.iter_bytes():
+                    size += len(chunk)
+                    if size > 80 << 20:
+                        raise ValueError("clip demasiado grande")
+                    fh.write(chunk)
+        tmp.rename(dst)
+        return dst
+    except (httpx.HTTPError, ValueError, KeyError, OSError) as e:
+        log.warning("clip de stock no disponible (%s): %s", query, e)
+        return None
 
 
 # ---------- render ----------
@@ -165,8 +242,9 @@ def _render_format(req: RenderRequest, fmt: str, out_dir: Path, tmp: Path, voice
     inputs: list[str] = []
     filters: list[str] = []
     for i, (scene, d) in enumerate(zip(scenes, durations)):
-        if backgrounds:
-            bg = backgrounds[i % len(backgrounds)]
+        # Prioridad del fondo: material de la marca > clip de stock de la escena > degradado.
+        bg = backgrounds[i % len(backgrounds)] if backgrounds else _stock_clip(scene.stock_query, fmt, req.pexels_api_key, f"{req.job_id}|{i}", d)
+        if bg:
             if bg.suffix.lower() in IMAGE_EXT:
                 inputs += ["-loop", "1", "-t", f"{d:.3f}", "-i", str(bg)]
                 # zoom lento tipo Ken Burns
@@ -268,7 +346,7 @@ def render(req: RenderRequest):
     out_dir = _safe_job_dir(req.job_id)
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        voice = _tts(req.script.voiceover, tmp / "voice.mp3")
+        voice = _tts(req.script.voiceover, tmp / "voice.mp3", req.tts)
         videos = {fmt: _render_format(req, fmt, out_dir, tmp, voice) for fmt in req.formats}
     log.info("renderizado %s: %s", req.job_id, list(videos))
     return {"videos": videos}

@@ -31,6 +31,8 @@ app = FastAPI(title="ZENTRIX creative-ai")
 class Scene(BaseModel):
     text: str = Field(description="Texto corto en pantalla (máx. ~7 palabras)")
     visual: str = Field(description="Descripción del fondo/plano: colores, objetos, movimiento")
+    stock_query: str = Field(description="2 a 4 palabras clave EN INGLÉS para buscar un clip de video de stock que ilustre la escena, "
+                             "p. ej. 'roulette wheel closeup', 'business team laptop', 'phone payment'. Sin marcas ni personas famosas.")
     duration_s: float = Field(description="Duración de la escena en segundos (2 a 5)")
 
 
@@ -61,6 +63,43 @@ class ScriptsRequest(BaseModel):
     required_disclaimers: dict[str, list[str]] = {}
     landing_url: str = ""
     anthropic_api_key: str = ""  # la que el usuario guardó en el panel
+    goal: str = "clicks"  # clicks | leads | registrations | purchases
+    insights: dict | None = None  # ganadores/perdedores de campañas anteriores
+
+
+GOALS = {
+    "clicks": "llevar tráfico a la web",
+    "leads": "conseguir contactos / solicitudes de demo (el CTA debe invitar a pedir información o una demo)",
+    "registrations": "conseguir registros (el CTA debe invitar a registrarse)",
+    "purchases": "conseguir compras o depósitos (el CTA debe invitar a empezar ahora; sin prometer ganancias)",
+}
+
+
+def _pct(x: float) -> str:
+    return f"{x * 100:.2f}".replace(".", ",") + " %"
+
+
+def _insights_text(ins: dict | None) -> str:
+    """Convierte las métricas reales del cliente en instrucciones para la IA."""
+    if not ins:
+        return ""
+    lines = []
+    for w in ins.get("winners") or []:
+        lines.append(f"- GANADOR · ángulo «{w['angle']}» (titular: «{w.get('headline', '')}») · CTR {_pct(w.get('ctr', 0))} · "
+                     f"{w.get('conversions', 0):.0f} conversiones en {w.get('impressions', 0)} impresiones")
+    for l in ins.get("losers") or []:
+        lines.append(f"- PERDEDOR · ángulo «{l['angle']}» · CTR {_pct(l.get('ctr', 0))} · {l.get('conversions', 0):.0f} conversiones")
+    tested = ins.get("tested") or []
+    if not lines and not tested:
+        return ""
+    out = "\n\nAprendizajes reales de las campañas anteriores de esta marca:\n" + ("\n".join(lines) if lines else "- Aún sin ganadores claros.")
+    if tested:
+        out += "\nÁngulos ya probados: " + ", ".join(f"«{t}»" for t in tested[:30])
+    out += ("\n\nCómo usarlos: aproximadamente la mitad de las variantes deben ser EVOLUCIONES de los ganadores "
+            "(mismo ángulo, nuevo gancho, nuevo titular, nueva primera escena). No repitas los perdedores. "
+            "El resto, ángulos nuevos que todavía no se hayan probado. Indica en `angle` el nombre del ángulo; "
+            "para una evolución usa exactamente el mismo nombre del ganador.")
+    return out
 
 
 class Violation(BaseModel):
@@ -123,12 +162,13 @@ Edad mínima: {req.age_min}+
 Avisos obligatorios por jurisdicción (incluye al menos uno de cada lista en el disclaimer):
 {disclaimers or '- (ninguno adicional)'}
 URL de destino: {req.landing_url}
+Objetivo de la campaña: {GOALS.get(req.goal, GOALS["clicks"])}
 
 Marca:
 {json.dumps(req.brand, ensure_ascii=False, indent=2)}
 
 Brief del cliente:
-{req.brief if isinstance(req.brief, str) else json.dumps(req.brief, ensure_ascii=False, indent=2)}"""
+{req.brief if isinstance(req.brief, str) else json.dumps(req.brief, ensure_ascii=False, indent=2)}{_insights_text(req.insights)}"""
 
 
 def _key(req_key: str) -> str:
@@ -202,10 +242,13 @@ def _offline_variants(req: ScriptsRequest) -> ScriptSet:
             cta="Conoce más",
             disclaimer=disclaimer,
             scenes=[
-                Scene(text=name, visual="logo sobre fondo con luces", duration_s=2.5),
-                Scene(text=angle, visual="mesa de juego con luces de neón", duration_s=3.5),
-                Scene(text="Resultados medibles" if req.kind == "b2b" else "Con licencia y seguro", visual="gráficas y escudo", duration_s=3),
-                Scene(text=f"Conoce más · {disclaimer}", visual="logo y botón", duration_s=3),
+                Scene(text=name, visual="logo sobre fondo con luces", duration_s=2.5,
+                      stock_query="business team office" if req.kind == "b2b" else "casino lights"),
+                Scene(text=angle, visual="mesa de juego con luces de neón", duration_s=3.5,
+                      stock_query="data dashboard laptop" if req.kind == "b2b" else "roulette wheel"),
+                Scene(text="Resultados medibles" if req.kind == "b2b" else "Con licencia y seguro", visual="gráficas y escudo", duration_s=3,
+                      stock_query="growth chart screen" if req.kind == "b2b" else "phone payment"),
+                Scene(text=f"Conoce más · {disclaimer}", visual="logo y botón", duration_s=3, stock_query="city night lights"),
             ],
             hashtags=["casino", "entretenimiento"],
         ))

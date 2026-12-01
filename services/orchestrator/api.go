@@ -64,6 +64,8 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("DELETE /v1/tenants/{id}/ad-accounts/{platform}", a.deleteAdAccount)
 	mux.HandleFunc("PUT /v1/tenants/{id}/autopilot", a.putAutopilot)
 	mux.HandleFunc("POST /v1/tenants/{id}/assets", a.uploadAsset)
+	mux.HandleFunc("GET /v1/tenants/{id}/insights", a.tenantInsights)
+	mux.HandleFunc("GET /v1/tenants/{id}/ad-accounts/meta/pixels", a.metaPixels)
 
 	mux.HandleFunc("POST /v1/campaigns", a.createCampaign)
 	mux.HandleFunc("GET /v1/campaigns", a.listCampaigns)
@@ -529,11 +531,15 @@ func (a *API) createCampaign(w http.ResponseWriter, r *http.Request) {
 		AgeMin            int             `json:"age_min"`
 		AutoPublish       bool            `json:"auto_publish"`
 		ActivateOnPublish bool            `json:"activate_on_publish"`
+		Goal              string          `json:"goal"`
 	}
 	if !decode(w, r, &in) {
 		return
 	}
 	var problems []string
+	if in.Goal != "" && !validGoals[in.Goal] {
+		problems = append(problems, "objetivo (clicks|leads|registrations|purchases)")
+	}
 	if in.TenantID == "" {
 		problems = append(problems, "operador")
 	}
@@ -587,7 +593,7 @@ func (a *API) createCampaign(w http.ResponseWriter, r *http.Request) {
 	c := &Campaign{
 		TenantID: in.TenantID, Name: strings.TrimSpace(in.Name), Brief: in.Brief, Countries: in.Countries, Platforms: in.Platforms,
 		Language: in.Language, LandingURL: in.LandingURL, DailyBudgetCents: int64(in.DailyBudget*100 + 0.5), Currency: strings.ToUpper(in.Currency),
-		Variants: in.Variants, AgeMin: in.AgeMin, AutoPublish: in.AutoPublish, ActivateOnPublish: in.ActivateOnPublish,
+		Variants: in.Variants, AgeMin: in.AgeMin, AutoPublish: in.AutoPublish, ActivateOnPublish: in.ActivateOnPublish, Goal: goalOr(in.Goal),
 	}
 	if err := a.store.CreateCampaign(r.Context(), c); err != nil {
 		storeErr(w, err)
@@ -738,4 +744,44 @@ func (a *API) deleteCampaign(w http.ResponseWriter, r *http.Request) {
 	}
 	os.RemoveAll(filepath.Join(a.mediaDir, "videos", id))
 	w.WriteHeader(204)
+}
+
+func (a *API) tenantInsights(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	sandbox := a.store.AdsMode(ctx) == "sandbox"
+	st, err := a.store.TenantAngleStats(ctx, r.PathValue("id"), sandbox)
+	if err != nil {
+		storeErr(w, err)
+		return
+	}
+	if st == nil {
+		st = []AngleStat{}
+	}
+	writeJSON(w, 200, map[string]any{"angles": st, "sandbox_data": sandbox})
+}
+
+// metaPixels lista los píxeles de la cuenta de Meta conectada (para optimizar por conversiones).
+func (a *API) metaPixels(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	accts, _ := a.store.AdAccounts(ctx, r.PathValue("id"))
+	for _, ac := range accts {
+		if ac.Platform != "meta" {
+			continue
+		}
+		creds, err := a.sealer.Open(ac.CredentialsEnc)
+		if err != nil {
+			storeErr(w, err)
+			return
+		}
+		url, _ := a.svc.AdsURL(a.store.AdsMode(ctx) == "sandbox", "meta")
+		var out json.RawMessage
+		if err := a.svc.post(ctx, url+"/v1/pixels", time.Minute, map[string]any{"credentials": creds, "account": AccountRef{ExternalID: ac.ExternalID, Config: ac.Config}}, &out); err != nil {
+			writeErr(w, 502, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(out)
+		return
+	}
+	writeErr(w, 404, errors.New("primero conecta la cuenta de Meta"))
 }

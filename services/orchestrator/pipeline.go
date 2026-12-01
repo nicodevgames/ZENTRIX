@@ -165,10 +165,15 @@ func (p *Pipeline) produce(ctx context.Context, c *Campaign) error {
 
 	// 1. Guiones con IA (con la clave de Claude guardada en Ajustes, si existe).
 	claudeKey := p.setting(ctx, SettingAnthropicKey)
+	insights := p.insights(ctx, c)
+	if insights != nil && len(insights.Winners)+len(insights.Losers) > 0 {
+		p.store.LogEvent(ctx, c.ID, "learning_applied", map[string]int{"winners": len(insights.Winners), "losers": len(insights.Losers)})
+	}
 	var scripts ScriptsResponse
 	err = p.svc.post(ctx, p.svc.CreativeAI+"/v1/scripts", 10*time.Minute, ScriptsRequest{
 		Kind: tenant.Kind, Brand: tenant.Brand, Brief: c.Brief, Language: c.Language, Countries: c.Countries, Variants: c.Variants,
 		AgeMin: ageMin, RequiredDisclaimers: pre.RequiredDisclaimers, LandingURL: c.LandingURL, AnthropicAPIKey: claudeKey,
+		Goal: goalOr(c.Goal), Insights: insights,
 	}, &scripts)
 	if err != nil {
 		return fmt.Errorf("creative-ai: %w", err)
@@ -221,6 +226,11 @@ func (p *Pipeline) produce(ctx context.Context, c *Campaign) error {
 
 	// 3. Render de videos en paralelo (todos los formatos por variante).
 	p.store.SetCampaignStatus(ctx, c.ID, "rendering", "")
+	integ := loadIntegrations(ctx, p.store, p.sealer)
+	var tts *TTSConfig
+	if integ.ElevenLabsKey != "" {
+		tts = &TTSConfig{Provider: "elevenlabs", APIKey: integ.ElevenLabsKey, VoiceID: integ.ElevenLabsVoice}
+	}
 	disclaimer := approved[0].script.Disclaimer
 	var wg sync.WaitGroup
 	errs := make(chan error, len(approved))
@@ -236,6 +246,7 @@ func (p *Pipeline) produce(ctx context.Context, c *Campaign) error {
 			if err := p.svc.post(ctx, p.svc.VideoRenderer+"/v1/render", 15*time.Minute, RenderRequest{
 				JobID: fmt.Sprintf("%s/v%d", c.ID, a.creative.Variant), Script: a.script, Brand: tenant.Brand,
 				Formats: p.formats, AgeBadge: ageBadge(tenant.Kind, ageMin), Disclaimer: d, Language: c.Language,
+				TTS: tts, PexelsKey: integ.PexelsKey,
 			}, &rr); err != nil {
 				errs <- fmt.Errorf("render v%d: %w", a.creative.Variant, err)
 				return
@@ -335,7 +346,7 @@ func (p *Pipeline) publish(ctx context.Context, c *Campaign) error {
 			Account:     AccountRef{ExternalID: acct.ExternalID, Config: acct.Config},
 			Campaign: PublishCampaign{
 				Name: c.Name, Countries: c.Countries, AgeMin: c.AgeMin, DailyBudgetCents: c.DailyBudgetCents,
-				Currency: c.Currency, LandingURL: c.LandingURL, Language: c.Language, Activate: c.ActivateOnPublish,
+				Currency: c.Currency, LandingURL: c.LandingURL, Language: c.Language, Activate: c.ActivateOnPublish, Goal: goalOr(c.Goal),
 			},
 			Creatives: pcs,
 		}, &out)
@@ -401,4 +412,27 @@ func ageBadge(kind string, ageMin int) string {
 		return ""
 	}
 	return fmt.Sprintf("%d+", ageMin)
+}
+
+// insights resume qué ángulos ganaron y perdieron en las campañas anteriores del cliente.
+func (p *Pipeline) insights(ctx context.Context, c *Campaign) *Insights {
+	stats, err := p.store.TenantAngleStats(ctx, c.TenantID, p.store.AdsMode(ctx) == "sandbox")
+	if err != nil || len(stats) == 0 {
+		return nil
+	}
+	in := &Insights{Goal: goalOr(c.Goal)}
+	for _, a := range stats {
+		in.Tested = append(in.Tested, a.Angle)
+		switch a.Verdict {
+		case "winner":
+			if len(in.Winners) < 4 {
+				in.Winners = append(in.Winners, a)
+			}
+		case "loser":
+			if len(in.Losers) < 4 {
+				in.Losers = append(in.Losers, a)
+			}
+		}
+	}
+	return in
 }

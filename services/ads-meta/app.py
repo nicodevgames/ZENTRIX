@@ -36,7 +36,27 @@ VIDEO_PREFERENCE = ["9x16", "1x1", "16x9"]
 DEFAULT_CONVERSIONS = [
     "offsite_conversion.fb_pixel_complete_registration", "complete_registration",
     "offsite_conversion.fb_pixel_purchase", "purchase",
+    "offsite_conversion.fb_pixel_lead", "lead",
 ]
+
+# Objetivo de ZENTRIX → (objetivo de campaña de Meta, evento del píxel que se optimiza)
+GOALS = {
+    "leads": ("OUTCOME_LEADS", "LEAD"),
+    "registrations": ("OUTCOME_LEADS", "COMPLETE_REGISTRATION"),
+    "purchases": ("OUTCOME_SALES", "PURCHASE"),
+}
+
+
+def _optimization(goal: str, cfg: dict, warnings: list[str]) -> tuple[str, dict]:
+    """Devuelve (objetivo de campaña, campos del conjunto de anuncios) según el objetivo pedido."""
+    if goal in GOALS:
+        pixel = str(cfg.get("pixel_id") or "").strip()
+        if pixel:
+            objective, event = GOALS[goal]
+            return objective, {"optimization_goal": "OFFSITE_CONVERSIONS",
+                               "promoted_object": {"pixel_id": pixel, "custom_event_type": event}}
+        warnings.append("sin píxel de Meta configurado: se optimiza por clics en lugar de conversiones")
+    return "OUTCOME_TRAFFIC", {"optimization_goal": "LINK_CLICKS"}
 
 app = FastAPI(title="ZENTRIX ads-meta")
 
@@ -91,6 +111,7 @@ class PublishCampaign(BaseModel):
     landing_url: str
     language: str = "es"
     activate: bool = False
+    goal: str = "clicks"
 
 
 class PublishRequest(BaseModel):
@@ -188,10 +209,11 @@ def publish(req: PublishRequest):
     status = "ACTIVE" if req.campaign.activate else "PAUSED"
     warnings: list[str] = []
 
+    objective, opt = _optimization(req.campaign.goal, cfg, warnings)
     try:
         campaign = account.create_campaign(params={
             "name": req.campaign.name,
-            "objective": "OUTCOME_TRAFFIC",
+            "objective": objective,
             "status": status,
             "special_ad_categories": [],
             "is_adset_budget_sharing_enabled": False,
@@ -207,7 +229,7 @@ def publish(req: PublishRequest):
             # La Marketing API usa la unidad mínima de la moneda de la cuenta (centavos).
             "daily_budget": req.campaign.daily_budget_cents,
             "billing_event": "IMPRESSIONS",
-            "optimization_goal": "LINK_CLICKS",
+            **opt,
             "bid_strategy": "LOWEST_COST_WITHOUT_CAP",
             "destination_type": "WEBSITE",
             "targeting": targeting,
@@ -311,3 +333,19 @@ def set_status(req: StatusRequest):
     except FacebookRequestError as e:
         raise _fb_error(e)
     return {"status": req.status}
+
+
+class PixelsRequest(BaseModel):
+    credentials: Credentials
+    account: Account
+
+
+@app.post("/v1/pixels")
+def pixels(req: PixelsRequest):
+    """Píxeles de la cuenta publicitaria (para optimizar por conversiones)."""
+    api = _api(req.credentials)
+    try:
+        rows = AdAccount(_act(req.account.external_id), api=api).get_ads_pixels(fields=["id", "name", "last_fired_time"])
+        return {"pixels": [{"id": p["id"], "name": p.get("name", ""), "last_fired_time": p.get("last_fired_time", "")} for p in rows]}
+    except FacebookRequestError as e:
+        raise _fb_error(e)

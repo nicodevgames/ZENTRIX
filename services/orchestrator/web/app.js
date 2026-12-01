@@ -132,6 +132,13 @@ async function busy(btn, fn) {
 const COUNTRIES = { MX: "México", CO: "Colombia", PE: "Perú", AR: "Argentina", BR: "Brasil", CL: "Chile", EC: "Ecuador", ES: "España", GB: "Reino Unido", US: "Estados Unidos", "CA-ON": "Ontario", "US-NJ": "New Jersey" };
 const CURRENCIES = ["USD", "MXN", "COP", "PEN", "ARS", "BRL", "CLP", "EUR", "GBP"];
 const LANGS = { es: "Español", en: "Inglés", pt: "Portugués" };
+const GOALS = {
+  clicks: ["Visitas a la web", "Más gente entra a tu página. Lo más barato para empezar."],
+  leads: ["Contactos / demos", "Personas que dejan sus datos o piden una demo. Requiere píxel de Meta."],
+  registrations: ["Registros", "Personas que crean una cuenta. Requiere píxel de Meta."],
+  purchases: ["Compras / depósitos", "Personas que pagan o depositan. Requiere píxel de Meta."],
+};
+const goalSelect = (cur = "clicks") => html`<select class="input" name="goal">${Object.entries(GOALS).map(([k, [l]]) => html`<option value="${k}" ${k === cur ? "selected" : ""}>${l}</option>`)}</select>`;
 const STATUS = {
   queued: ["En cola", "", "Esperando turno"],
   generating: ["Escribiendo guiones", "info", "La IA está creando las variantes"],
@@ -469,6 +476,8 @@ const EVENTS = {
   autopilot_created: ["Creada por el piloto automático", "zap", "gold", (d) => (d.avoid_angles ? `Evitando ${d.avoid_angles} ángulos ya usados` : "")],
   autopilot_retired: ["Retirada por el piloto automático", "zap", "", () => "Reemplazada por una campaña más nueva"],
   retried: ["Reintentada", "refresh", ""],
+  learning_applied: ["La IA usó lo aprendido", "trend", "gold", (d) => `${d.winners} ángulos ganadores a evolucionar · ${d.losers} perdedores descartados`],
+  autopilot_fatigue: ["Creativos agotados", "refresh", "gold", () => "El piloto lanzará creativos nuevos antes de lo previsto"],
 };
 
 const PIPE = [["Guiones", "spark"], ["Videos", "film"], ["Revisión", "eye"], ["Publicación", "send"], ["En vivo", "trend"]];
@@ -550,6 +559,7 @@ async function viewCampaign(id, quiet) {
             <dt>Cliente</dt><dd><a href="#/clientes/${c.tenant_id}" style="font-weight:600">${t.name}</a> ${kindPill(t.kind)}</dd>
             <dt>Origen</dt><dd>${d.source === "autopilot" ? html`<span class="pill gold">${ic("zap")} Piloto automático</span>` : "Manual"}</dd>
             <dt>Modo</dt><dd>${mode}</dd>
+            <dt>Objetivo</dt><dd>${(GOALS[c.goal] || GOALS.clicks)[0]}</dd>
             <dt>Plataformas</dt><dd>${platTags(c.platforms)}</dd>
             <dt>Países</dt><dd>${c.countries.map((x) => COUNTRIES[x] ? `${COUNTRIES[x]} (${x})` : x).join(", ")}</dd>
             <dt>Presupuesto diario</dt><dd class="tnum">${money(c.daily_budget_cents, c.currency)}</dd>
@@ -611,6 +621,7 @@ function variantCard(cr, m) {
           <div><b>${compact(m.impressions)}</b><span>Impresiones</span></div>
           <div><b>${compact(m.clicks)}</b><span>Clics</span></div>
           <div><b>${pct(m.clicks, m.impressions)}</b><span>CTR</span></div>
+          ${m.conversions ? html`<div><b>${num(m.conversions)}</b><span>Conversiones</span></div>` : ""}
         </div>
         <div class="row">${m.status.map(([p, st]) => html`<span class="pill ${st === "active" ? "ok" : ""}">${p === "meta" ? "Meta" : "Google"} · ${st === "active" ? "activo" : "en pausa"}</span>`)}</div>` : ""}
     </div>
@@ -638,7 +649,7 @@ async function viewClients() {
   if (location.hash.includes("?nuevo")) openNewClient();
 }
 
-const CLIENT_TABS = [["marca", "palette", "Marca"], ["cuentas", "link", "Cuentas"], ["licencias", "license", "Licencias"], ["piloto", "zap", "Piloto automático"], ["campanas", "mega", "Campañas"]];
+const CLIENT_TABS = [["marca", "palette", "Marca"], ["cuentas", "link", "Cuentas"], ["licencias", "license", "Licencias"], ["piloto", "zap", "Piloto automático"], ["rendimiento", "trend", "Rendimiento"], ["campanas", "mega", "Campañas"]];
 async function viewClient(id, tab = "marca") {
   setPage({ title: "Cliente", crumbs: [["#/clientes", "Clientes"]] });
   setContent(skeleton());
@@ -654,6 +665,7 @@ async function viewClient(id, tab = "marca") {
   else if (tab === "cuentas") { d.integ = await GET("/v1/integrations").catch(() => null); body = clientAccounts(d); }
   else if (tab === "licencias") body = clientLicenses(d);
   else if (tab === "piloto") body = clientAutopilot(d);
+  else if (tab === "rendimiento") body = await clientPerformance(d);
   else body = await clientCampaigns(d);
   setContent(html`
     <div class="client-hero" style="margin:4px 0 22px">
@@ -753,7 +765,8 @@ function clientAccounts(d) {
     const c = (a && a.config) || {};
     return html`<div class="card connect"><div class="card-body stack">
       <div class="row" style="justify-content:space-between"><div class="platform"><div class="logo ${p}">${isMeta ? ic("meta") : googleG}</div><div><h3 style="margin:0">${isMeta ? "Meta Ads" : "Google Ads"}</h3><div class="muted small">${isMeta ? "Facebook e Instagram" : "YouTube, Discover y Gmail"}</div></div></div>${status(a)}</div>
-      ${a ? html`<div class="conn-info">${ic("check")}<div><b>${c.account_name || a.external_id}</b><div class="small muted">${a.external_id}${c.page_name ? html` · Página: ${c.page_name}` : ""}${!b2b && a.certified_countries.length ? html` · Autorizada en ${a.certified_countries.join(", ")}` : ""}</div></div></div>`
+      ${a ? html`<div class="conn-info">${ic("check")}<div><b>${c.account_name || a.external_id}</b><div class="small muted">${a.external_id}${c.page_name ? html` · Página: ${c.page_name}` : ""}${!b2b && a.certified_countries.length ? html` · Autorizada en ${a.certified_countries.join(", ")}` : ""}</div></div></div>
+        ${isMeta ? html`<div class="row" style="justify-content:space-between;padding:10px 14px;border-radius:12px;border:1px dashed var(--line-2)"><div><b style="font-size:13px">Píxel de conversiones</b><div class="small muted">${c.pixel_id ? `ID ${c.pixel_id}${c.pixel_name ? " · " + c.pixel_name : ""}` : "Sin píxel: las campañas solo pueden optimizar por visitas"}</div></div><button type="button" class="btn sm" data-act="pick-pixel" data-id="${t.id}">${c.pixel_id ? "Cambiar" : "Elegir píxel"}</button></div>` : ""}`
         : html`<p class="muted" style="margin:0">${isMeta ? "Inicia sesión con Facebook, elige la cuenta publicitaria y la página. Nada más." : "Inicia sesión con Google y elige tu cuenta de Google Ads. Nada más."}</p>`}
       <div class="row">
         <button class="btn ${a ? "" : "primary"} big" data-act="oauth" data-platform="${p}" data-id="${t.id}" ${ready[p] ? "" : "disabled"} data-busy=" Abriendo…">${isMeta ? ic("meta") : googleG} ${a ? "Reconectar" : isMeta ? "Conectar con Facebook" : "Conectar con Google"}</button>
@@ -873,6 +886,7 @@ function clientAutopilot(d) {
           <div class="field"><label>Brief</label><textarea class="input" name="brief" rows="5" placeholder="${t.kind === "b2b" ? "Ej.: Plataforma de CRM para casinos online. Integración en 7 días, reduce el churn, soporte 24/7. Queremos demos agendadas." : "Ej.: Casino online con ruleta y blackjack en vivo, pagos en 24 h, bono de bienvenida (aplican TyC). Objetivo: registros."}">${a.brief}</textarea></div>
           <div class="field"><label>Países</label>${chips("countries", a.countries)}</div>
           <div class="field"><label>URL de destino</label><input class="input" name="landing_url" type="url" value="${a.landing_url}" placeholder="https://…"></div>
+          <div class="field"><label>¿Qué resultado quieres?</label>${goalSelect(a.goal || "clicks")}<span class="hint" data-goal-hint>${(GOALS[a.goal] || GOALS.clicks)[1]}</span></div>
         </div>
       </div>
       <div class="card"><div class="card-head"><h3>Presupuesto y ritmo</h3></div>
@@ -896,6 +910,30 @@ async function clientCampaigns(d) {
     <table class="table"><thead><tr><th>Campaña</th><th>Estado</th><th class="hide-m">Plataformas</th><th>Países</th><th>Creada</th></tr></thead><tbody>
     ${camps.map((c) => html`<tr data-href="#/campanas/${c.id}"><td class="t-main">${c.name}</td><td>${pill(c.status)}</td><td class="hide-m">${platTags(c.platforms)}</td><td>${c.countries.join(", ")}</td><td class="muted small">${ago(c.created_at)}</td></tr>`)}
     </tbody></table>` : html`<div class="empty"><div class="e-ic">${ic("mega")}</div><h3>Sin campañas</h3><p>Crea la primera para este cliente.</p><button class="btn primary" data-act="new-campaign" data-tenant="${d.tenant.id}">${ic("plus")} Nueva campaña</button></div>`}</div>`;
+}
+
+async function clientPerformance(d) {
+  const r = await GET(`/v1/tenants/${d.tenant.id}/insights`);
+  const rows = r.angles;
+  const best = Math.max(...rows.map((a) => a.ctr), 0) || 1;
+  const verdict = { winner: html`<span class="pill ok">${ic("trend")} Ganador</span>`, loser: html`<span class="pill bad">Perdedor</span>`, testing: html`<span class="pill">Probando</span>` };
+  const winners = rows.filter((a) => a.verdict === "winner").length;
+  return html`
+    <div class="banner info" style="margin-bottom:18px">${ic("spark")}<div class="grow"><b>Así aprende la IA</b>Cada campaña nueva de este cliente evoluciona los ángulos ganadores, descarta los perdedores y prueba ideas nuevas.${r.sandbox_data ? " Estás en modo prueba: estos datos son simulados." : ""}</div></div>
+    <div class="grid g4" style="margin-bottom:18px">
+      ${kpi("spark", "Ángulos probados", num(rows.length), "")}
+      ${kpi("trend", "Ganadores", num(winners), "se repiten y mejoran")}
+      ${kpi("eye", "Impresiones", compact(rows.reduce((s, a) => s + a.impressions, 0)), "")}
+      ${kpi("click", "Conversiones", num(rows.reduce((s, a) => s + a.conversions, 0)), "")}
+    </div>
+    <div class="card" style="overflow:hidden">
+      <div class="card-head"><div><h3>Rendimiento por ángulo creativo</h3><p>Ordenado por volumen. Se necesitan al menos 1.000 impresiones para declarar un ganador.</p></div></div>
+      ${rows.length ? html`<table class="table"><thead><tr><th>Ángulo</th><th>Resultado</th><th class="num">Impresiones</th><th class="num">CTR</th><th class="num hide-m">Conversiones</th></tr></thead><tbody>
+        ${rows.map((a) => html`<tr style="cursor:default"><td><div class="t-main">${a.angle}</div><div class="t-sub">${a.headline}</div>
+          <div class="bar" style="height:5px;margin-top:6px;max-width:220px"><span style="width:${(a.ctr / best) * 100}%;background:${a.verdict === "winner" ? "var(--ok)" : a.verdict === "loser" ? "var(--bad)" : "var(--muted)"}"></span></div></td>
+          <td>${verdict[a.verdict]}</td><td class="num">${num(a.impressions)}</td><td class="num">${pct(a.clicks, a.impressions)}</td><td class="num hide-m">${num(a.conversions)}</td></tr>`)}
+      </tbody></table>` : html`<div class="empty"><div class="e-ic">${ic("trend")}</div><h3>Todavía no hay datos</h3><p>Cuando las campañas de este cliente acumulen impresiones, aquí verás qué ideas funcionan y cuáles no.</p></div>`}
+    </div>`;
 }
 
 // ───────────────────────── vista: piloto automático ─────────────────────────
@@ -1032,6 +1070,8 @@ async function viewGuide() {
           ["¿Cuánto tarda una campaña?", "Entre 2 y 5 minutos desde que la creas hasta tener los videos."],
           ["¿Gasta dinero sola?", "Solo si eliges «Automático» o activas los anuncios. «Revisar antes» y «Publicar en pausa» no gastan nada."],
           ["¿Qué es el modo Prueba?", "Simula todo sin tocar Facebook ni Google. Sirve para practicar. Se cambia en Ajustes."],
+          ["¿Mejora con el tiempo?", "Sí. Cada campaña mide qué ideas consiguen más clics y resultados. Las siguientes evolucionan las ganadoras y descartan las perdedoras. Lo ves en Clientes → Rendimiento."],
+          ["¿Cómo consigo registros o depósitos y no solo clics?", "Instala el píxel de Meta en tu web, elígelo en Clientes → Cuentas y crea la campaña con el resultado «Registros», «Contactos» o «Compras»."],
           ["¿Qué hace el piloto automático?", "Cada cierto tiempo crea una campaña nueva con ideas distintas, la publica, apaga las variantes que no funcionan y retira la anterior."],
           ["Mi campaña dice «Bloqueada»", "Si el cliente es Casino, falta una licencia o un permiso del país. Si en realidad vendes herramientas, cambia el cliente a tipo B2B en Marca."],
         ].map(([q, a]) => html`<details class="faq"><summary>${q}</summary><p>${a}</p></details>`)}
@@ -1121,6 +1161,7 @@ async function openNewCampaign(tenantId) {
         <div class="field"><label>Nombre de la campaña</label><input class="input" name="name" placeholder="Ej.: Lanzamiento diciembre" required></div>
       </div>
       <div class="field"><label>Brief</label><textarea class="input" name="brief" rows="5" required placeholder="Qué vendes, a quién, qué lo hace especial y qué quieres lograr (registros, demos, visitas…)."></textarea><span class="hint">Cuanto más concreto, mejores guiones.</span></div>
+      <div class="field"><label>¿Qué resultado quieres?</label>${goalSelect("clicks")}<span class="hint" data-goal-hint>${GOALS.clicks[1]}</span></div>
       <div class="field"><label>Países</label>${chips("countries", ["MX"])}</div>
       <div class="field"><label>URL de destino</label><input class="input" name="landing_url" type="url" placeholder="https://…" required></div>
       <div class="grid g2">
@@ -1182,6 +1223,17 @@ function integrationsCard(integ) {
           <div class="field"><label>Client secret</label><input class="input" name="google_client_secret" type="password" autocomplete="off" placeholder="${integ.google.client_secret ? integ.google.client_secret + " (guardado)" : ""}"></div>
           <div class="field"><label>Developer token de Google Ads</label><input class="input" name="google_developer_token" type="password" autocomplete="off" placeholder="${integ.google.developer_token ? integ.google.developer_token + " (guardado)" : ""}"></div>
           <div class="field"><label>URL de redirección <span class="muted">(pégala en Google Cloud)</span></label>${uri(integ.google.redirect_uri)}</div>
+        </div>
+      </div>
+      <hr class="sep">
+      <div class="row"><div class="logo" style="width:28px;height:28px;border-radius:8px;display:grid;place-items:center;background:linear-gradient(135deg,#f59e0b,#ef4444);color:#fff">${ic("film")}</div><b>Calidad de video</b><span class="muted small">Opcional, pero es lo que más sube el rendimiento</span></div>
+      <div class="grid g2">
+        <div class="stack">
+          <div class="field"><label>Clips de stock · clave de Pexels ${integ.video.stock_ready ? html`<span class="pill ok">${ic("check")} Activo</span>` : ""}</label><input class="input" name="pexels_api_key" type="password" autocomplete="off" placeholder="${integ.video.pexels_api_key ? integ.video.pexels_api_key + " (guardada)" : "Gratis en pexels.com/api"}"><span class="hint">Cada escena usa un clip real (ruletas, oficinas, pagos…) en vez de un fondo de color.</span></div>
+        </div>
+        <div class="stack">
+          <div class="field"><label>Voz en off · clave de ElevenLabs ${integ.video.tts_ready ? html`<span class="pill ok">${ic("check")} Activa</span>` : ""}</label><input class="input" name="elevenlabs_api_key" type="password" autocomplete="off" placeholder="${integ.video.elevenlabs_api_key ? integ.video.elevenlabs_api_key + " (guardada)" : "elevenlabs.io → Profile → API key"}"></div>
+          <div class="field"><label>ID de la voz <span class="muted">(opcional)</span></label><input class="input" name="elevenlabs_voice_id" value="${integ.video.elevenlabs_voice_id}" placeholder="Por defecto: voz multilingüe estándar"></div>
         </div>
       </div>
     </div>
@@ -1259,6 +1311,16 @@ const ACT = {
     document.body.appendChild(ta); ta.select();
     try { document.execCommand("copy"); done(); } finally { ta.remove(); }
   },
+  "pick-pixel": (el) => busy(el, async () => {
+    const r = await GET(`/v1/tenants/${el.dataset.id}/ad-accounts/meta/pixels`);
+    const px = r.pixels || [];
+    if (!px.length) return toast("Esta cuenta no tiene píxeles. Créalo en el Administrador de eventos de Meta e instálalo en tu web.", "bad");
+    openOverlay(html`<form class="modal" data-form="pixel" data-id="${el.dataset.id}">
+      <div class="d-head"><div><h2>Elige el píxel</h2><p>Con él, Meta optimiza los anuncios para conseguir registros, leads o compras reales.</p></div></div>
+      <div class="d-body"><div class="opt-list">${px.map((p, i) => html`<label class="opt ${i === 0 ? "on" : ""}"><input type="radio" name="pixel" value="${p.id}|${p.name}" ${i === 0 ? "checked" : ""}><span class="opt-dot"></span><div><b>${p.name || p.id}</b><div class="small muted">ID ${p.id}${p.last_fired_time ? " · última señal " + ago(p.last_fired_time) : " · sin señales todavía"}</div></div></label>`)}</div></div>
+      <div class="d-foot"><button type="button" class="btn" data-act="close">Cancelar</button><button class="btn primary" type="submit">${ic("check")} Usar este píxel</button></div>
+    </form>`, true);
+  }),
   "rm-key": async () => {
     if (!(await confirmBox("¿Quitar la clave de Claude?", "Los guiones se generarán con plantillas hasta que agregues otra.", "Quitar"))) return;
     await api("DELETE", "/v1/settings/anthropic_api_key"); toast("Clave eliminada"); route();
@@ -1373,6 +1435,7 @@ const FORMS = {
       countries: (f.get("countries") || "").split(",").filter(Boolean), platforms: f.getAll("platforms"),
       language: f.get("language"), landing_url: f.get("landing_url").trim(), daily_budget: parseFloat(f.get("daily_budget")) || 0,
       currency: f.get("currency"), variants: +f.get("variants"), every_days: +f.get("every_days"), activate: f.get("activate") === "on",
+      goal: f.get("goal"),
     };
     if (cfg.enabled && !cfg.platforms.length) throw new Error("Elige al menos una plataforma");
     await api("PUT", `/v1/tenants/${form.dataset.id}/autopilot`, cfg);
@@ -1391,10 +1454,18 @@ const FORMS = {
     toast(`${form.dataset.platform === "meta" ? "Meta" : "Google"} conectado`);
     route();
   },
+  async pixel(form) {
+    const [id, name] = fd(form).get("pixel").split("|");
+    const acc = S.client.ad_accounts.find((a) => a.platform === "meta");
+    await api("PUT", `/v1/tenants/${form.dataset.id}/ad-accounts/meta`, { external_id: acc.external_id, config: { ...(acc.config || {}), pixel_id: id, pixel_name: name }, certified_countries: acc.certified_countries });
+    closeOverlay();
+    toast("Píxel conectado: ya puedes optimizar por resultados");
+    route();
+  },
   async integrations(form) {
     const f = fd(form);
     const body = {};
-    for (const k of ["meta_app_id", "meta_app_secret", "google_client_id", "google_client_secret", "google_developer_token"]) body[k] = (f.get(k) || "").trim();
+    for (const k of ["meta_app_id", "meta_app_secret", "google_client_id", "google_client_secret", "google_developer_token", "elevenlabs_api_key", "elevenlabs_voice_id", "pexels_api_key"]) body[k] = (f.get(k) || "").trim();
     await api("PUT", "/v1/integrations", body);
     toast("Integraciones guardadas");
     route();
@@ -1415,6 +1486,7 @@ const FORMS = {
       tenant_id: f.get("tenant_id"), name: f.get("name").trim(), brief: f.get("brief").trim(), countries, platforms,
       language: f.get("language"), landing_url: f.get("landing_url").trim(), daily_budget: parseFloat(f.get("daily_budget")),
       currency: f.get("currency"), variants: +f.get("variants"), auto_publish: mode !== "review", activate_on_publish: mode === "auto",
+      goal: f.get("goal"),
     });
     S.lastTenant = f.get("tenant_id");
     closeOverlay();
@@ -1469,6 +1541,10 @@ document.addEventListener("change", async (e) => {
     $$(`input[name="${t.name}"]`, t.form || document).forEach((r) => r.closest(".choice").classList.toggle("on", r.checked));
   }
   if (t.matches("input[type=color]")) t.nextElementSibling.textContent = t.value;
+  if (t.matches("select[name=goal]")) {
+    const h = t.closest(".field")?.querySelector("[data-goal-hint]");
+    if (h) h.textContent = (GOALS[t.value] || GOALS.clicks)[1];
+  }
   if (t.matches("[data-change=camp-tenant]")) { S.campTenant = t.value; S.renderCampaigns?.(); }
   if (t.matches("[data-change=ads-mode]")) {
     try {

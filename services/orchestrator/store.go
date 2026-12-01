@@ -124,6 +124,7 @@ type Campaign struct {
 	AutoPublish       bool            `json:"auto_publish"`
 	ActivateOnPublish bool            `json:"activate_on_publish"`
 	Status            string          `json:"status"`
+	Goal              string          `json:"goal"` // clicks | leads | registrations | purchases
 	Error             string          `json:"error"`
 	CreatedAt         time.Time       `json:"created_at"`
 	UpdatedAt         time.Time       `json:"updated_at"`
@@ -215,12 +216,12 @@ func (s *Store) AdAccounts(ctx context.Context, tenantID string) ([]AdAccount, e
 // ---------- campañas ----------
 
 const campaignCols = `id, tenant_id, name, brief, countries, platforms, language, landing_url, daily_budget_cents, currency,
-	variants, age_min, auto_publish, activate_on_publish, status, error, created_at, updated_at`
+	variants, age_min, auto_publish, activate_on_publish, status, error, created_at, updated_at, goal`
 
 func scanCampaign(r pgx.Row) (*Campaign, error) {
 	c := &Campaign{}
 	err := r.Scan(&c.ID, &c.TenantID, &c.Name, &c.Brief, &c.Countries, &c.Platforms, &c.Language, &c.LandingURL,
-		&c.DailyBudgetCents, &c.Currency, &c.Variants, &c.AgeMin, &c.AutoPublish, &c.ActivateOnPublish, &c.Status, &c.Error, &c.CreatedAt, &c.UpdatedAt)
+		&c.DailyBudgetCents, &c.Currency, &c.Variants, &c.AgeMin, &c.AutoPublish, &c.ActivateOnPublish, &c.Status, &c.Error, &c.CreatedAt, &c.UpdatedAt, &c.Goal)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -230,11 +231,11 @@ func scanCampaign(r pgx.Row) (*Campaign, error) {
 func (s *Store) CreateCampaign(ctx context.Context, c *Campaign) error {
 	return s.db.QueryRow(ctx, `
 		INSERT INTO campaigns(tenant_id, name, brief, countries, platforms, language, landing_url, daily_budget_cents, currency,
-			variants, age_min, auto_publish, activate_on_publish)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+			variants, age_min, auto_publish, activate_on_publish, goal)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		RETURNING id, status, created_at, updated_at`,
 		c.TenantID, c.Name, c.Brief, c.Countries, c.Platforms, c.Language, c.LandingURL, c.DailyBudgetCents, c.Currency,
-		c.Variants, c.AgeMin, c.AutoPublish, c.ActivateOnPublish).Scan(&c.ID, &c.Status, &c.CreatedAt, &c.UpdatedAt)
+		c.Variants, c.AgeMin, c.AutoPublish, c.ActivateOnPublish, goalOr(c.Goal)).Scan(&c.ID, &c.Status, &c.CreatedAt, &c.UpdatedAt)
 }
 
 func (s *Store) GetCampaign(ctx context.Context, id string) (*Campaign, error) {
@@ -471,7 +472,7 @@ func (s *Store) ListAllCampaigns(ctx context.Context, tenantID string) ([]Campai
 		var tn string
 		if err := rows.Scan(&c.ID, &c.TenantID, &c.Name, &c.Brief, &c.Countries, &c.Platforms, &c.Language, &c.LandingURL,
 			&c.DailyBudgetCents, &c.Currency, &c.Variants, &c.AgeMin, &c.AutoPublish, &c.ActivateOnPublish, &c.Status, &c.Error,
-			&c.CreatedAt, &c.UpdatedAt, &tn); err != nil {
+			&c.CreatedAt, &c.UpdatedAt, &c.Goal, &tn); err != nil {
 			return nil, err
 		}
 		out = append(out, CampaignRow{c, tn})
@@ -556,4 +557,103 @@ func (s *Store) DeleteCampaign(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 	return err
+}
+
+// ---------- objetivos y aprendizaje ----------
+
+var validGoals = map[string]bool{"clicks": true, "leads": true, "registrations": true, "purchases": true}
+
+func goalOr(g string) string {
+	if validGoals[g] {
+		return g
+	}
+	return "clicks"
+}
+
+// AngleStat: rendimiento acumulado de un ángulo creativo de un cliente.
+type AngleStat struct {
+	Angle       string  `json:"angle"`
+	Headline    string  `json:"headline"`
+	Variants    int     `json:"variants"`
+	Impressions int64   `json:"impressions"`
+	Clicks      int64   `json:"clicks"`
+	Conversions float64 `json:"conversions"`
+	SpendMicros int64   `json:"spend_micros"`
+	CTR         float64 `json:"ctr"`
+	ConvRate    float64 `json:"conv_rate"` // conversiones por cada 1000 impresiones
+	Verdict     string  `json:"verdict"`   // winner | loser | testing
+}
+
+// TenantAngleStats agrega las métricas reales por ángulo. Las métricas del modo prueba
+// solo se usan si la plataforma está en modo prueba (para no aprender de datos ficticios).
+func (s *Store) TenantAngleStats(ctx context.Context, tenantID string, includeSandbox bool) ([]AngleStat, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT cr.script->>'angle', max(cr.script->>'headline'), count(DISTINCT cr.id),
+			COALESCE(sum((p.metrics->>'impressions')::bigint),0), COALESCE(sum((p.metrics->>'clicks')::bigint),0),
+			COALESCE(sum((p.metrics->>'conversions')::float8),0), COALESCE(sum((p.metrics->>'spend_micros')::bigint),0)
+		FROM creatives cr
+		JOIN campaigns c ON c.id = cr.campaign_id
+		JOIN publications p ON p.creative_id = cr.id
+		WHERE c.tenant_id = $1 AND p.metrics ? 'impressions' AND COALESCE(cr.script->>'angle','') <> ''
+			AND ($2 OR COALESCE(p.external_ids->>'_sandbox','') <> '1')
+		GROUP BY 1 ORDER BY 4 DESC LIMIT 100`, tenantID, includeSandbox)
+	if err != nil {
+		return nil, err
+	}
+	stats, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (AngleStat, error) {
+		var a AngleStat
+		err := r.Scan(&a.Angle, &a.Headline, &a.Variants, &a.Impressions, &a.Clicks, &a.Conversions, &a.SpendMicros)
+		return a, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	ClassifyAngles(stats, 1000)
+	return stats, nil
+}
+
+// ClassifyAngles marca ganadores y perdedores entre los ángulos con volumen suficiente.
+// Si hay conversiones se compara por conversiones/impresión; si no, por CTR.
+func ClassifyAngles(stats []AngleStat, minImpr int64) {
+	useConv := false
+	for i := range stats {
+		a := &stats[i]
+		if a.Impressions > 0 {
+			a.CTR = float64(a.Clicks) / float64(a.Impressions)
+			a.ConvRate = a.Conversions * 1000 / float64(a.Impressions)
+		}
+		if a.Conversions > 0 {
+			useConv = true
+		}
+		a.Verdict = "testing"
+	}
+	score := func(a AngleStat) float64 {
+		if useConv {
+			return a.ConvRate
+		}
+		return a.CTR
+	}
+	var best float64
+	n := 0
+	for _, a := range stats {
+		if a.Impressions >= minImpr {
+			n++
+			best = max(best, score(a))
+		}
+	}
+	if n < 2 || best == 0 {
+		return
+	}
+	for i := range stats {
+		a := &stats[i]
+		if a.Impressions < minImpr {
+			continue
+		}
+		switch s := score(*a); {
+		case s >= 0.8*best:
+			a.Verdict = "winner"
+		case s < 0.5*best:
+			a.Verdict = "loser"
+		}
+	}
 }

@@ -58,3 +58,25 @@ func TestSealerRoundTrip(t *testing.T) {
 		t.Fatal("debe detectar manipulación")
 	}
 }
+
+func TestClassifyAngles(t *testing.T) {
+	st := []AngleStat{
+		{Angle: "mesas en vivo", Impressions: 10000, Clicks: 300},
+		{Angle: "bono", Impressions: 10000, Clicks: 280},
+		{Angle: "pagos rápidos", Impressions: 10000, Clicks: 100},
+		{Angle: "nuevo", Impressions: 300, Clicks: 1},
+	}
+	ClassifyAngles(st, 1000)
+	want := []string{"winner", "winner", "loser", "testing"}
+	for i, w := range want {
+		if st[i].Verdict != w {
+			t.Errorf("%s: esperaba %s, obtuve %s", st[i].Angle, w, st[i].Verdict)
+		}
+	}
+	// Con conversiones manda la tasa de conversión, no el CTR.
+	st2 := []AngleStat{{Angle: "a", Impressions: 5000, Clicks: 400, Conversions: 1}, {Angle: "b", Impressions: 5000, Clicks: 100, Conversions: 10}}
+	ClassifyAngles(st2, 1000)
+	if st2[0].Verdict != "loser" || st2[1].Verdict != "winner" {
+		t.Errorf("conversiones: %+v", st2)
+	}
+}

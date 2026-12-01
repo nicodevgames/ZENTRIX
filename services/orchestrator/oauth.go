@@ -35,6 +35,10 @@ type Integrations struct {
 	GoogleClientID       string `json:"google_client_id"`
 	GoogleClientSecret   string `json:"google_client_secret"`
 	GoogleDeveloperToken string `json:"google_developer_token"`
+	// Calidad de video
+	ElevenLabsKey   string `json:"elevenlabs_api_key"`
+	ElevenLabsVoice string `json:"elevenlabs_voice_id"`
+	PexelsKey       string `json:"pexels_api_key"`
 }
 
 func (i Integrations) MetaReady() bool { return i.MetaAppID != "" && i.MetaAppSecret != "" }
@@ -60,9 +64,13 @@ func envDefault(k, d string) string {
 }
 
 func (a *API) integrations(ctx context.Context) Integrations {
+	return loadIntegrations(ctx, a.store, a.sealer)
+}
+
+func loadIntegrations(ctx context.Context, st *Store, sealer *Sealer) Integrations {
 	var in Integrations
-	if enc, _, err := a.store.GetSetting(ctx, SettingIntegrations); err == nil {
-		if plain, err := a.sealer.Open(enc); err == nil {
+	if enc, _, err := st.GetSetting(ctx, SettingIntegrations); err == nil {
+		if plain, err := sealer.Open(enc); err == nil {
 			json.Unmarshal(plain, &in)
 		}
 	}
@@ -196,8 +204,10 @@ func (a *API) getIntegrations(w http.ResponseWriter, r *http.Request) {
 		return s[:4] + "…" + s[len(s)-4:]
 	}
 	writeJSON(w, 200, map[string]any{
-		"meta":       map[string]any{"ready": in.MetaReady(), "app_id": in.MetaAppID, "app_secret": mask(in.MetaAppSecret), "redirect_uri": redirectURI(r, "meta")},
-		"google":     map[string]any{"ready": in.GoogleReady(), "client_id": in.GoogleClientID, "client_secret": mask(in.GoogleClientSecret), "developer_token": mask(in.GoogleDeveloperToken), "redirect_uri": redirectURI(r, "google")},
+		"meta":   map[string]any{"ready": in.MetaReady(), "app_id": in.MetaAppID, "app_secret": mask(in.MetaAppSecret), "redirect_uri": redirectURI(r, "meta")},
+		"google": map[string]any{"ready": in.GoogleReady(), "client_id": in.GoogleClientID, "client_secret": mask(in.GoogleClientSecret), "developer_token": mask(in.GoogleDeveloperToken), "redirect_uri": redirectURI(r, "google")},
+		"video": map[string]any{"elevenlabs_api_key": mask(in.ElevenLabsKey), "elevenlabs_voice_id": in.ElevenLabsVoice, "pexels_api_key": mask(in.PexelsKey),
+			"tts_ready": in.ElevenLabsKey != "", "stock_ready": in.PexelsKey != ""},
 		"public_url": publicBase(r),
 		"https":      strings.HasPrefix(publicBase(r), "https://"),
 		"ip_host":    isIPHost(publicBase(r)),
@@ -229,6 +239,9 @@ func (a *API) putIntegrations(w http.ResponseWriter, r *http.Request) {
 	set(&cur.GoogleClientID, in.GoogleClientID)
 	set(&cur.GoogleClientSecret, in.GoogleClientSecret)
 	set(&cur.GoogleDeveloperToken, in.GoogleDeveloperToken)
+	set(&cur.ElevenLabsKey, in.ElevenLabsKey)
+	set(&cur.ElevenLabsVoice, in.ElevenLabsVoice)
+	set(&cur.PexelsKey, in.PexelsKey)
 	b, _ := json.Marshal(cur)
 	enc, err := a.sealer.Seal(b)
 	if err != nil {

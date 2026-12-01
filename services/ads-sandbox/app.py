@@ -65,3 +65,8 @@ def status(req: dict):
     for ref in req["ads"]:
         STATE[ref["external_ids"].get("ad_id", "")] = req["status"]
     return {"status": req["status"]}
+
+
+@app.post("/v1/pixels")
+def pixels(req: dict):
+    return {"pixels": [{"id": "1234567890", "name": "Píxel de prueba", "last_fired_time": ""}]}

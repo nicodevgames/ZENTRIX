@@ -94,6 +94,7 @@ class PublishCampaign(BaseModel):
     landing_url: str
     language: str = "es"
     activate: bool = False
+    goal: str = "clicks"
 
 
 class PublishRequest(BaseModel):
@@ -258,7 +259,9 @@ def publish(req: PublishRequest):
         c.status = status
         c.campaign_budget = budget_rn
         c.contains_eu_political_advertising = enums.EuPoliticalAdvertisingStatusEnum.DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING
-        if cfg.get("bidding") == "maximize_conversions":
+        if cfg.get("bidding") == "maximize_conversions" or (req.campaign.goal != "clicks" and cfg.get("bidding") != "maximize_clicks"):
+            # Requiere acciones de conversión configuradas en la cuenta de Google Ads.
+            warnings.append("optimizando por conversiones: la cuenta debe tener acciones de conversión activas")
             client.copy_from(c.maximize_conversions, client.get_type("MaximizeConversions"))
         else:
             client.copy_from(c.target_spend, client.get_type("TargetSpend"))  # = Maximizar clics

@@ -22,6 +22,7 @@ type AutopilotConfig struct {
 	Variants    int      `json:"variants"`
 	EveryDays   int      `json:"every_days"` // cada cuántos días se renuevan los creativos
 	Activate    bool     `json:"activate"`   // activar anuncios al publicar
+	Goal        string   `json:"goal"`       // clicks | leads | registrations | purchases
 }
 
 func (a *AutopilotConfig) Validate() error {
@@ -58,6 +59,7 @@ func (a *AutopilotConfig) Validate() error {
 	if a.EveryDays <= 0 {
 		a.EveryDays = 7
 	}
+	a.Goal = goalOr(a.Goal)
 	for i := range a.Countries {
 		a.Countries[i] = strings.ToUpper(strings.TrimSpace(a.Countries[i]))
 	}
@@ -160,40 +162,42 @@ func (a *Autopilot) handle(ctx context.Context, tenantID, tenantName string, cfg
 		case "rejected":
 			// Compliance la bloqueó (licencia, certificación…): no reintentar en bucle; esperar el ciclo.
 		}
-		if time.Since(newest.created) < time.Duration(cfg.EveryDays)*24*time.Hour {
+		due := time.Since(newest.created) >= time.Duration(cfg.EveryDays)*24*time.Hour
+		fatigued := newest.status == "live" && time.Since(newest.created) > 48*time.Hour && a.exhausted(ctx, newest.id)
+		if !due && !fatigued {
 			return nil
+		}
+		if fatigued && !due {
+			a.store.LogEvent(ctx, newest.id, "autopilot_fatigue", map[string]string{"motivo": "el optimizador pausó casi todas las variantes"})
 		}
 	}
 
-	// Ángulos ya usados para pedirle a la IA ideas nuevas.
-	var used []string
-	arows, err := a.store.db.Query(ctx, `SELECT DISTINCT cr.script->>'angle' FROM creatives cr JOIN campaigns c ON c.id=cr.campaign_id
-		WHERE c.tenant_id=$1 AND cr.script->>'angle' <> '' ORDER BY 1 LIMIT 40`, tenantID)
-	if err == nil {
-		for arows.Next() {
-			var s string
-			if arows.Scan(&s) == nil {
-				used = append(used, s)
-			}
-		}
-		arows.Close()
-	}
+	// El pipeline añade solo los aprendizajes (ganadores/perdedores) del cliente.
 	brief, _ := json.Marshal(map[string]any{
-		"brief":          cfg.Brief,
-		"evitar_angulos": used,
-		"nota":           "Campaña del piloto automático: propone ángulos creativos nuevos, distintos a los ya usados.",
+		"brief": cfg.Brief,
+		"nota":  "Campaña del piloto automático: evoluciona lo que ya funciona y prueba 1 o 2 ángulos nuevos.",
 	})
 	camp := &Campaign{
 		TenantID: tenantID, Name: fmt.Sprintf("Autopiloto · %s", time.Now().Format("2006-01-02")), Brief: brief,
 		Countries: cfg.Countries, Platforms: cfg.Platforms, Language: cfg.Language, LandingURL: cfg.LandingURL,
 		DailyBudgetCents: int64(cfg.DailyBudget*100 + 0.5), Currency: cfg.Currency, Variants: cfg.Variants, AgeMin: 18,
-		AutoPublish: true, ActivateOnPublish: cfg.Activate,
+		AutoPublish: true, ActivateOnPublish: cfg.Activate, Goal: cfg.Goal,
 	}
 	if err := a.store.CreateCampaign(ctx, camp); err != nil {
 		return err
 	}
 	a.store.db.Exec(ctx, `UPDATE campaigns SET source='autopilot' WHERE id=$1`, camp.ID)
-	a.store.LogEvent(ctx, camp.ID, "autopilot_created", map[string]any{"tenant": tenantName, "avoid_angles": len(used)})
+	a.store.LogEvent(ctx, camp.ID, "autopilot_created", map[string]any{"tenant": tenantName})
 	slog.Info("autopilot: campaña creada", "tenant", tenantName, "campaign", camp.ID)
 	return nil
+}
+
+// exhausted: la campaña tenía varias variantes y el optimizador ya pausó todas menos una.
+func (a *Autopilot) exhausted(ctx context.Context, campaignID string) bool {
+	var total, active int
+	a.store.db.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE status='active') FROM publications
+		WHERE campaign_id=$1 AND creative_id IS NOT NULL`, campaignID).Scan(&total, &active)
+	var pausedByOptimizer int
+	a.store.db.QueryRow(ctx, `SELECT count(*) FROM events WHERE campaign_id=$1 AND kind='optimizer_paused'`, campaignID).Scan(&pausedByOptimizer)
+	return total >= 2 && active <= 1 && pausedByOptimizer > 0
 }
