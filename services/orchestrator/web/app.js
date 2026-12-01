@@ -1229,7 +1229,8 @@ function integrationsCard(integ) {
       <div class="row"><div class="logo" style="width:28px;height:28px;border-radius:8px;display:grid;place-items:center;background:linear-gradient(135deg,#f59e0b,#ef4444);color:#fff">${ic("film")}</div><b>Calidad de video</b><span class="muted small">Opcional, pero es lo que más sube el rendimiento</span></div>
       <div class="grid g2">
         <div class="stack">
-          <div class="field"><label>Clips de stock · clave de Pexels ${integ.video.stock_ready ? html`<span class="pill ok">${ic("check")} Activo</span>` : ""}</label><input class="input" name="pexels_api_key" type="password" autocomplete="off" placeholder="${integ.video.pexels_api_key ? integ.video.pexels_api_key + " (guardada)" : "Gratis en pexels.com/api"}"><span class="hint">Cada escena usa un clip real (ruletas, oficinas, pagos…) en vez de un fondo de color.</span></div>
+          <div class="field"><label>Clips de stock · clave de Pixabay ${integ.video.stock_ready ? html`<span class="pill ok">${ic("check")} Activo</span>` : ""}</label><input class="input" name="pixabay_api_key" type="password" autocomplete="off" placeholder="${integ.video.pixabay_api_key ? integ.video.pixabay_api_key + " (guardada)" : "Gratis en pixabay.com/api/docs"}"><span class="hint">Cada escena usa un clip real (ruletas, oficinas, pagos…) en vez de un fondo de color.</span></div>
+          <div class="field"><label>o clave de Pexels <span class="muted">(si ya tienes una)</span></label><input class="input" name="pexels_api_key" type="password" autocomplete="off" placeholder="${integ.video.pexels_api_key ? integ.video.pexels_api_key + " (guardada)" : "Opcional"}"></div>
         </div>
         <div class="stack">
           <div class="field"><label>Voz en off · clave de ElevenLabs ${integ.video.tts_ready ? html`<span class="pill ok">${ic("check")} Activa</span>` : ""}</label><input class="input" name="elevenlabs_api_key" type="password" autocomplete="off" placeholder="${integ.video.elevenlabs_api_key ? integ.video.elevenlabs_api_key + " (guardada)" : "elevenlabs.io → Profile → API key"}"></div>
@@ -1465,7 +1466,7 @@ const FORMS = {
   async integrations(form) {
     const f = fd(form);
     const body = {};
-    for (const k of ["meta_app_id", "meta_app_secret", "google_client_id", "google_client_secret", "google_developer_token", "elevenlabs_api_key", "elevenlabs_voice_id", "pexels_api_key"]) body[k] = (f.get(k) || "").trim();
+    for (const k of ["meta_app_id", "meta_app_secret", "google_client_id", "google_client_secret", "google_developer_token", "elevenlabs_api_key", "elevenlabs_voice_id", "pexels_api_key", "pixabay_api_key"]) body[k] = (f.get(k) || "").trim();
     await api("PUT", "/v1/integrations", body);
     toast("Integraciones guardadas");
     route();

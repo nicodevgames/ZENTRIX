@@ -173,6 +173,7 @@ type RenderRequest struct {
 	Language   string          `json:"language"`
 	TTS        *TTSConfig      `json:"tts,omitempty"`
 	PexelsKey  string          `json:"pexels_api_key,omitempty"`
+	PixabayKey string          `json:"pixabay_api_key,omitempty"`
 }
 
 type TTSConfig struct {

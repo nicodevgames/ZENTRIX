@@ -39,6 +39,7 @@ type Integrations struct {
 	ElevenLabsKey   string `json:"elevenlabs_api_key"`
 	ElevenLabsVoice string `json:"elevenlabs_voice_id"`
 	PexelsKey       string `json:"pexels_api_key"`
+	PixabayKey      string `json:"pixabay_api_key"`
 }
 
 func (i Integrations) MetaReady() bool { return i.MetaAppID != "" && i.MetaAppSecret != "" }
@@ -206,8 +207,8 @@ func (a *API) getIntegrations(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"meta":   map[string]any{"ready": in.MetaReady(), "app_id": in.MetaAppID, "app_secret": mask(in.MetaAppSecret), "redirect_uri": redirectURI(r, "meta")},
 		"google": map[string]any{"ready": in.GoogleReady(), "client_id": in.GoogleClientID, "client_secret": mask(in.GoogleClientSecret), "developer_token": mask(in.GoogleDeveloperToken), "redirect_uri": redirectURI(r, "google")},
-		"video": map[string]any{"elevenlabs_api_key": mask(in.ElevenLabsKey), "elevenlabs_voice_id": in.ElevenLabsVoice, "pexels_api_key": mask(in.PexelsKey),
-			"tts_ready": in.ElevenLabsKey != "", "stock_ready": in.PexelsKey != ""},
+		"video": map[string]any{"elevenlabs_api_key": mask(in.ElevenLabsKey), "elevenlabs_voice_id": in.ElevenLabsVoice, "pexels_api_key": mask(in.PexelsKey), "pixabay_api_key": mask(in.PixabayKey),
+			"tts_ready": in.ElevenLabsKey != "", "stock_ready": in.PexelsKey != "" || in.PixabayKey != ""},
 		"public_url": publicBase(r),
 		"https":      strings.HasPrefix(publicBase(r), "https://"),
 		"ip_host":    isIPHost(publicBase(r)),
@@ -242,6 +243,7 @@ func (a *API) putIntegrations(w http.ResponseWriter, r *http.Request) {
 	set(&cur.ElevenLabsKey, in.ElevenLabsKey)
 	set(&cur.ElevenLabsVoice, in.ElevenLabsVoice)
 	set(&cur.PexelsKey, in.PexelsKey)
+	set(&cur.PixabayKey, in.PixabayKey)
 	b, _ := json.Marshal(cur)
 	enc, err := a.sealer.Seal(b)
 	if err != nil {

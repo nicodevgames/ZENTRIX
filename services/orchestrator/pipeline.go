@@ -246,7 +246,7 @@ func (p *Pipeline) produce(ctx context.Context, c *Campaign) error {
 			if err := p.svc.post(ctx, p.svc.VideoRenderer+"/v1/render", 15*time.Minute, RenderRequest{
 				JobID: fmt.Sprintf("%s/v%d", c.ID, a.creative.Variant), Script: a.script, Brand: tenant.Brand,
 				Formats: p.formats, AgeBadge: ageBadge(tenant.Kind, ageMin), Disclaimer: d, Language: c.Language,
-				TTS: tts, PexelsKey: integ.PexelsKey,
+				TTS: tts, PexelsKey: integ.PexelsKey, PixabayKey: integ.PixabayKey,
 			}, &rr); err != nil {
 				errs <- fmt.Errorf("render v%d: %w", a.creative.Variant, err)
 				return

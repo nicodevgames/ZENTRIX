@@ -65,7 +65,8 @@ class RenderRequest(BaseModel):
     disclaimer: str = ""
     language: str = "es"
     tts: dict | None = None        # {"provider": "elevenlabs", "api_key": "...", "voice_id": "..."}
-    pexels_api_key: str = ""       # clips de stock por escena
+    pexels_api_key: str = ""       # clips de stock por escena (Pexels)
+    pixabay_api_key: str = ""      # alternativa gratuita (Pixabay)
 
 
 # ---------- utilidades ----------
@@ -125,6 +126,7 @@ def _wrap(text: str, width_px: int, font_px: int) -> str:
 DEFAULT_VOICE = "21m00Tcm4TlvDq8ikWAM"  # voz multilingüe de la biblioteca de ElevenLabs
 ELEVENLABS_URL = os.getenv("ELEVENLABS_URL", "https://api.elevenlabs.io")
 PEXELS_URL = os.getenv("PEXELS_URL", "https://api.pexels.com")
+PIXABAY_URL = os.getenv("PIXABAY_URL", "https://pixabay.com")
 
 
 def _tts(text: str, out: Path, cfg: dict | None = None) -> Path | None:
@@ -178,16 +180,38 @@ def _pexels_search(query: str, orient: str, key: str, cache: Path) -> list[dict]
     return videos
 
 
-def _stock_clip(query: str, fmt: str, key: str, seed: str, min_dur: float) -> Path | None:
+def _pixabay_search(query: str, key: str, cache: Path) -> list[dict]:
+    """Búsqueda de videos en Pixabay (sin filtro de orientación: se recorta al formato)."""
+    idx = cache / f"px-{hashlib.sha1(query.encode()).hexdigest()[:16]}.json"
+    if idx.exists() and time.time() - idx.stat().st_mtime < 7 * 86400:
+        try:
+            return json.loads(idx.read_text())
+        except ValueError:
+            pass
+    r = httpx.get(f"{PIXABAY_URL}/api/videos/", params={"key": key, "q": query, "per_page": 10, "safesearch": "true"}, timeout=30)
+    if r.status_code != 200:
+        log.warning("Pixabay %s: %s", r.status_code, r.text[:200])
+        return []
+    videos = []
+    for h in r.json().get("hits", []):
+        sizes = h.get("videos", {})
+        f = next((sizes[k] for k in ("large", "medium", "small") if sizes.get(k, {}).get("url")), None)
+        if f:
+            videos.append({"id": f"pb{h.get('id')}", "duration": h.get("duration", 0), "link": f["url"]})
+    idx.write_text(json.dumps(videos))
+    return videos
+
+
+def _stock_clip(query: str, fmt: str, key: str, seed: str, min_dur: float, pixabay_key: str = "") -> Path | None:
     """Clip de Pexels para la escena. Búsquedas y descargas quedan en MEDIA_DIR/cache/stock."""
     query = (query or "").strip().lower()
-    if not key or not query:
+    if not (key or pixabay_key) or not query:
         return None
     orient = ORIENTATION.get(fmt, "landscape")
     cache = MEDIA_DIR / "cache" / "stock"
     cache.mkdir(parents=True, exist_ok=True)
     try:
-        videos = _pexels_search(query, orient, key, cache)
+        videos = _pexels_search(query, orient, key, cache) if key else _pixabay_search(query, pixabay_key, cache)
         long_enough = [v for v in videos if v["duration"] >= min_dur] or videos
         if not long_enough:
             return None
@@ -243,7 +267,7 @@ def _render_format(req: RenderRequest, fmt: str, out_dir: Path, tmp: Path, voice
     filters: list[str] = []
     for i, (scene, d) in enumerate(zip(scenes, durations)):
         # Prioridad del fondo: material de la marca > clip de stock de la escena > degradado.
-        bg = backgrounds[i % len(backgrounds)] if backgrounds else _stock_clip(scene.stock_query, fmt, req.pexels_api_key, f"{req.job_id}|{i}", d)
+        bg = backgrounds[i % len(backgrounds)] if backgrounds else _stock_clip(scene.stock_query, fmt, req.pexels_api_key, f"{req.job_id}|{i}", d, req.pixabay_api_key)
         if bg:
             if bg.suffix.lower() in IMAGE_EXT:
                 inputs += ["-loop", "1", "-t", f"{d:.3f}", "-i", str(bg)]
