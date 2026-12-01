@@ -303,12 +303,13 @@ func (p *Pipeline) publish(ctx context.Context, c *Campaign) error {
 
 	var failures []string
 	published := 0
+	sandbox := p.store.AdsMode(ctx) == "sandbox"
 	for _, platform := range c.Platforms {
 		if already[platform] {
 			published++
 			continue
 		}
-		url, ok := p.svc.Ads[platform]
+		url, ok := p.svc.AdsURL(sandbox, platform)
 		if !ok {
 			failures = append(failures, platform+": conector no configurado")
 			continue
@@ -341,6 +342,18 @@ func (p *Pipeline) publish(ctx context.Context, c *Campaign) error {
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", platform, err))
 			continue
+		}
+		if sandbox {
+			if out.CampaignExternalIDs == nil {
+				out.CampaignExternalIDs = map[string]string{}
+			}
+			out.CampaignExternalIDs["_sandbox"] = "1"
+			for i := range out.Ads {
+				if out.Ads[i].ExternalIDs == nil {
+					out.Ads[i].ExternalIDs = map[string]string{}
+				}
+				out.Ads[i].ExternalIDs["_sandbox"] = "1"
+			}
 		}
 		campIDs, _ := json.Marshal(out.CampaignExternalIDs)
 		p.store.AddPublication(ctx, &Publication{CampaignID: c.ID, Platform: platform, ExternalIDs: campIDs, Status: "campaign"})

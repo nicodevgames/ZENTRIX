@@ -23,6 +23,7 @@ from facebook_business.api import FacebookAdsApi
 from facebook_business.exceptions import FacebookRequestError
 from facebook_business.session import FacebookSession
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 log = logging.getLogger("ads-meta")
@@ -38,6 +39,16 @@ DEFAULT_CONVERSIONS = [
 ]
 
 app = FastAPI(title="ZENTRIX ads-meta")
+
+
+@app.exception_handler(Exception)
+async def _unexpected(_req, exc: Exception):
+    """Cualquier error no previsto (red, credenciales, datos) vuelve con un mensaje legible."""
+    log.exception("error no controlado")
+    msg = str(exc) or type(exc).__name__
+    if "ConnectionError" in type(exc).__name__ or "Max retries" in msg or "NameResolution" in msg:
+        msg = "no se pudo conectar con Meta; revisa la conexión a internet del servidor"
+    return JSONResponse(status_code=502, content={"detail": f"Meta: {msg[:500]}"})
 
 
 # ---------- contratos ----------

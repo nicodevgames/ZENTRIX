@@ -19,6 +19,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from google.ads.googleads.client import GoogleAdsClient
 from google.ads.googleads.errors import GoogleAdsException
 from google.api_core import protobuf_helpers
@@ -39,6 +40,16 @@ LANGUAGE_CONSTANTS = {"es": "1003", "en": "1000", "pt": "1014", "fr": "1002", "i
 AGE_RANGES = ["AGE_RANGE_18_24", "AGE_RANGE_25_34", "AGE_RANGE_35_44", "AGE_RANGE_45_54", "AGE_RANGE_55_64", "AGE_RANGE_65_UP"]
 
 app = FastAPI(title="ZENTRIX ads-google")
+
+
+@app.exception_handler(Exception)
+async def _unexpected(_req, exc: Exception):
+    """Cualquier error no previsto (red, credenciales, datos) vuelve con un mensaje legible."""
+    log.exception("error no controlado")
+    msg = str(exc) or type(exc).__name__
+    if "ConnectionError" in type(exc).__name__ or "Max retries" in msg or "NameResolution" in msg:
+        msg = "no se pudo conectar con Google Ads; revisa la conexión a internet del servidor"
+    return JSONResponse(status_code=502, content={"detail": f"Google Ads: {msg[:500]}"})
 
 
 # ---------- contratos ----------
@@ -416,3 +427,30 @@ def set_status(req: StatusRequest):
     except GoogleAdsException as e:
         raise _ads_error(e)
     return {"status": req.status}
+
+
+class AccountsRequest(BaseModel):
+    credentials: Credentials
+
+
+@app.post("/v1/accounts")
+def accounts(req: AccountsRequest):
+    """Cuentas de Google Ads a las que tiene acceso el usuario que inició sesión."""
+    client = _client(req.credentials)
+    out = []
+    try:
+        names = client.get_service("CustomerService").list_accessible_customers().resource_names
+        ga = client.get_service("GoogleAdsService")
+        for rn in names[:50]:
+            cid = rn.split("/")[-1]
+            item = {"id": cid, "name": cid, "currency": "", "manager": False}
+            try:
+                q = "SELECT customer.id, customer.descriptive_name, customer.currency_code, customer.manager FROM customer LIMIT 1"
+                for row in ga.search(customer_id=cid, query=q):
+                    item.update(name=row.customer.descriptive_name or cid, currency=row.customer.currency_code, manager=row.customer.manager)
+            except GoogleAdsException:
+                pass  # sin permiso directo (p. ej. solo vía MCC): se lista igual con su ID
+            out.append(item)
+    except GoogleAdsException as e:
+        raise _ads_error(e)
+    return {"accounts": out}

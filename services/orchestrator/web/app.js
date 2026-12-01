@@ -83,6 +83,8 @@ const P = {
   image: '<rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>',
   music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
   ext: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  book: '<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><path d="M8 7h8M8 11h6"/>',
+  help: '<circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01"/>',
   wand: '<path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72Z"/><path d="m14 7 3 3M5 6v4M19 14v4M10 2v2M7 8H3M21 16h-4M11 3H9"/>',
   meta: '<path d="M6.5 7C4 7 2 9.6 2 12.4 2 15 3.6 17 5.9 17c2 0 3.4-1.6 5.4-5 1.9-3.2 3.3-5 5.6-5C19.6 7 22 9.6 22 12.4 22 15 20.4 17 18.1 17c-2 0-3.4-1.6-5.4-5C10.8 8.8 9 7 6.5 7Z"/>',
 };
@@ -217,6 +219,7 @@ const NAV = [
   ["#/clientes", "building", "Clientes"],
   ["#/piloto", "zap", "Piloto automático"],
   ["#/ajustes", "gear", "Ajustes"],
+  ["#/guia", "book", "Guía"],
 ];
 
 function renderShell() {
@@ -245,6 +248,7 @@ function renderShell() {
         </div>
         <div class="spacer"></div>
         <div class="row" id="actions"></div>
+        <a class="btn ghost icon hide-m" href="#/guia" title="Guía de uso">${ic("help")}</a>
       </header>
       <main class="content" id="content"></main>
     </div>
@@ -293,6 +297,7 @@ const ROUTES = [
   [/^#\/clientes\/([\w-]+)(?:\/(\w+))?$/, viewClient],
   [/^#\/piloto$/, viewAutopilot],
   [/^#\/ajustes$/, viewSettings],
+  [/^#\/guia$/, viewGuide],
 ];
 
 async function route() {
@@ -341,6 +346,7 @@ async function viewDashboard() {
   const total = Object.values(o.by_status).reduce((a, b) => a + b, 0);
 
   setContent(html`
+    ${ov.ads_mode === "sandbox" ? html`<div class="banner info" style="margin-bottom:18px">${ic("info")}<div class="grow"><b>Modo prueba activo</b>Los anuncios no se envían a Meta ni a Google. Cámbialo a modo real en Ajustes cuando quieras publicar.</div><a class="btn sm" href="#/ajustes">Cambiar</a></div>` : ""}
     ${!ov.claude_configured ? html`<div class="banner warn" style="margin-bottom:18px">${ic("alert")}<div class="grow"><b>La IA no está conectada</b>Mientras tanto, los guiones se generan con plantillas básicas. Conecta Claude para obtener creativos de verdad.</div><a class="btn sm" href="#/ajustes">Conectar</a></div>` : ""}
     ${done < steps.length ? html`
     <div class="card" style="margin-bottom:18px">
@@ -495,6 +501,7 @@ async function viewCampaign(id, quiet) {
     if (activeAds < pubs.length) actions.push(html`<button class="btn primary" data-act="activate" data-id="${c.id}" data-busy=" Activando…">${ic("play")} Activar anuncios</button>`);
     if (activeAds > 0) actions.push(html`<button class="btn" data-act="pause" data-id="${c.id}" data-busy=" Pausando…">${ic("pause")} Pausar</button>`);
   }
+  if (!["generating", "rendering", "publishing"].includes(c.status) && activeAds === 0) actions.push(html`<button class="btn ghost icon danger" data-act="rm-campaign" data-id="${c.id}" title="Eliminar campaña">${ic("trash")}</button>`);
   if ((c.status === "failed" || c.status === "rejected") && !hasPubs) actions.push(html`<button class="btn" data-act="retry" data-id="${c.id}" data-busy=" …">${ic("refresh")} Reintentar</button>`);
   const livePill = c.status === "live" && pubs.length ? (activeAds ? html`<span class="pill ok live"><span class="dot"></span>En vivo · ${activeAds} anuncios</span>` : html`<span class="pill"><span class="dot"></span>Publicada · en pausa</span>`) : pill(c.status);
   setPage({ title: c.name, crumbs: [["#/campanas", "Campañas"], [`#/clientes/${c.tenant_id}`, t.name || "Cliente"]], actions: html`${livePill}${actions}` });
@@ -644,7 +651,7 @@ async function viewClient(id, tab = "marca") {
   setPage({ title: t.name, crumbs: [["#/clientes", "Clientes"]], actions: html`<button class="btn primary" data-act="new-campaign" data-tenant="${t.id}">${ic("plus")} <span class="hide-m">Nueva campaña</span></button>` });
   let body;
   if (tab === "marca") body = clientBrand(d);
-  else if (tab === "cuentas") body = clientAccounts(d);
+  else if (tab === "cuentas") { d.integ = await GET("/v1/integrations").catch(() => null); body = clientAccounts(d); }
   else if (tab === "licencias") body = clientLicenses(d);
   else if (tab === "piloto") body = clientAutopilot(d);
   else body = await clientCampaigns(d);
@@ -656,6 +663,10 @@ async function viewClient(id, tab = "marca") {
     </div>
     <div class="tabs">${tabs.map(([k, i, l]) => html`<a href="#/clientes/${t.id}/${k}" class="${k === tab ? "on" : ""}">${ic(i)}${l}</a>`)}</div>
     ${body}`);
+  const q = new URLSearchParams(location.hash.split("?")[1] || "");
+  if (q.get("oauth_error") || q.get("oauth")) history.replaceState(null, "", `${location.pathname}#/clientes/${t.id}/${tab}`);
+  if (q.get("oauth_error")) toast(q.get("oauth_error"), "bad");
+  if (q.get("oauth")) openPending(q.get("oauth"), d);
 }
 
 function kindChoice(name, cur) {
@@ -706,6 +717,10 @@ function clientBrand(d) {
         ${b.music_url ? html`<audio src="${assetURL(b.music_url)}" controls style="width:100%"></audio><button type="button" class="btn sm danger" data-act="rm-music" data-id="${t.id}" style="align-self:flex-start">${ic("trash")} Quitar</button>` : ""}
         <label class="btn sm" style="align-self:flex-start">${ic("music")} ${b.music_url ? "Cambiar" : "Subir"} música<input type="file" accept="audio/*" hidden data-upload="music" data-id="${t.id}"></label>
       </div>
+      <div class="card card-pad stack" style="border-color:rgba(244,63,94,.35)">
+        <div><div class="label">Eliminar cliente</div><div class="small muted">Borra el cliente, sus campañas, videos y credenciales de ZENTRIX. Lo publicado en Meta y Google no se toca.</div></div>
+        <button type="button" class="btn sm danger" data-act="rm-client" data-id="${t.id}" data-name="${t.name}" style="align-self:flex-start">${ic("trash")} Eliminar cliente</button>
+      </div>
     </div>
   </form>`;
 }
@@ -731,9 +746,28 @@ function clientAccounts(d) {
   const saved = "•••••• guardado (déjalo vacío para conservarlo)";
   const cert = (a) => b2b ? "" : html`<div class="field"><label>Países donde la cuenta está autorizada para anuncios de juego</label>${chips("certified_countries", (a && a.certified_countries) || [])}<span class="hint">Donde ${a === g ? "Google te dio la certificación de juegos de azar" : "Meta te dio la autorización escrita para juego"}.</span></div>`;
   const status = (a) => a ? html`<span class="pill ok">${ic("check")} Conectada</span>` : html`<span class="pill">No conectada</span>`;
+  const integ = d.integ || {};
+  const ready = { meta: !!integ.meta?.ready, google: !!integ.google?.ready };
+  const quick = (p, a) => {
+    const isMeta = p === "meta";
+    const c = (a && a.config) || {};
+    return html`<div class="card connect"><div class="card-body stack">
+      <div class="row" style="justify-content:space-between"><div class="platform"><div class="logo ${p}">${isMeta ? ic("meta") : googleG}</div><div><h3 style="margin:0">${isMeta ? "Meta Ads" : "Google Ads"}</h3><div class="muted small">${isMeta ? "Facebook e Instagram" : "YouTube, Discover y Gmail"}</div></div></div>${status(a)}</div>
+      ${a ? html`<div class="conn-info">${ic("check")}<div><b>${c.account_name || a.external_id}</b><div class="small muted">${a.external_id}${c.page_name ? html` · Página: ${c.page_name}` : ""}${!b2b && a.certified_countries.length ? html` · Autorizada en ${a.certified_countries.join(", ")}` : ""}</div></div></div>`
+        : html`<p class="muted" style="margin:0">${isMeta ? "Inicia sesión con Facebook, elige la cuenta publicitaria y la página. Nada más." : "Inicia sesión con Google y elige tu cuenta de Google Ads. Nada más."}</p>`}
+      <div class="row">
+        <button class="btn ${a ? "" : "primary"} big" data-act="oauth" data-platform="${p}" data-id="${t.id}" ${ready[p] ? "" : "disabled"} data-busy=" Abriendo…">${isMeta ? ic("meta") : googleG} ${a ? "Reconectar" : isMeta ? "Conectar con Facebook" : "Conectar con Google"}</button>
+        ${a ? html`<button type="button" class="btn ghost danger" data-act="rm-account" data-platform="${p}" data-id="${t.id}">${ic("trash")} Desconectar</button>` : ""}
+      </div>
+      ${ready[p] ? "" : html`<div class="small muted">${ic("info")} Este botón se activa cuando configuras la app de ${isMeta ? "Meta" : "Google"} una sola vez en <a href="#/ajustes" style="text-decoration:underline">Ajustes → Integraciones</a>. Mientras tanto usa la conexión manual de abajo.</div>`}
+    </div></div>`;
+  };
   return html`
   ${b2b ? html`<div class="banner info" style="margin-bottom:18px">${ic("info")}<div class="grow"><b>Cliente B2B</b>Sus anuncios van dirigidos a empresas del sector, así que no necesitan certificación de juegos de azar.</div></div>` : ""}
-  <div class="grid g2">
+  <div class="grid g2" style="margin-bottom:18px">${quick("meta", m)}${quick("google", g)}</div>
+  <details class="manual" ${ready.meta && ready.google ? "" : "open"}>
+  <summary>${ic("key")} Conexión manual <span class="muted">(avanzado: pegar IDs y tokens)</span></summary>
+  <div class="grid g2" style="margin-top:14px">
     <form class="card" data-form="account" data-platform="meta" data-id="${t.id}">
       <div class="card-head"><div class="platform"><div class="logo meta">${ic("meta")}</div><div><h3>Meta Ads</h3><p>Facebook e Instagram</p></div></div><div class="spacer"></div>${status(m)}</div>
       <div class="card-body stack">
@@ -774,6 +808,7 @@ function clientAccounts(d) {
       </div>
     </form>
   </div>
+  </details>
   <p class="muted small" style="margin-top:14px">${ic("shield")} Las credenciales se guardan cifradas (AES-256) y nunca se muestran de nuevo.</p>`;
 }
 
@@ -897,11 +932,11 @@ async function viewAutopilot() {
 async function viewSettings() {
   setPage({ title: "Ajustes" });
   setContent(skeleton());
-  const s = await GET("/v1/settings");
+  const [s, integ] = await Promise.all([GET("/v1/settings"), GET("/v1/integrations")]);
   const k = s.anthropic_api_key;
   const theme = store.get("zx-theme") || "auto";
   setContent(html`
-  <div class="grid g3">
+  <div class="grid g3" style="grid-auto-flow:dense">
     <div class="card span2">
       <div class="card-head"><div class="platform"><div class="logo" style="background:linear-gradient(135deg,#d97757,#c15f3c)">${ic("spark")}</div><div><h3>Inteligencia artificial · Claude</h3><p>Escribe los guiones, los textos y corrige lo que no pasa la revisión.</p></div></div><div class="spacer"></div>${k.configured ? html`<span class="pill ok">${ic("check")} Conectada</span>` : html`<span class="pill warn">No conectada</span>`}</div>
       <div class="card-body stack">
@@ -918,6 +953,16 @@ async function viewSettings() {
         </form>
       </div>
     </div>
+    <div class="card span2">
+      <div class="card-head"><div class="platform"><div class="logo" style="background:linear-gradient(135deg,#22c55e,#0ea5e9)">${ic("send")}</div><div><h3>Modo de publicación</h3><p>Dónde se publican las campañas nuevas.</p></div></div><div class="spacer"></div>${s.ads_mode === "live" ? html`<span class="pill ok live"><span class="dot"></span>Real</span>` : html`<span class="pill info">Prueba</span>`}</div>
+      <div class="card-body">
+        <div class="choice-grid">
+          <label class="choice ${s.ads_mode === "live" ? "on" : ""}"><input type="radio" name="ads_mode" value="live" data-change="ads-mode" ${s.ads_mode === "live" ? "checked" : ""}><div class="ic">${ic("send")}</div><div><b>Real</b><span>Publica de verdad en las cuentas de Meta y Google que conectes. Los anuncios activos consumen presupuesto.</span></div></label>
+          <label class="choice ${s.ads_mode === "sandbox" ? "on" : ""}"><input type="radio" name="ads_mode" value="sandbox" data-change="ads-mode" ${s.ads_mode === "sandbox" ? "checked" : ""}><div class="ic">${ic("shield")}</div><div><b>Prueba</b><span>Simula la publicación con métricas ficticias. No toca ninguna cuenta ni gasta dinero.</span></div></label>
+        </div>
+      </div>
+    </div>
+    ${integrationsCard(integ)}
     <div class="stack">
       <div class="card card-pad stack">
         <div class="label">Apariencia</div>
@@ -930,6 +975,99 @@ async function viewSettings() {
       </div>
     </div>
   </div>`);
+}
+
+// ───────────────────────── vista: guía ─────────────────────────
+const GUIDE = [
+  ["g-login", "Entra al panel", "Abre la dirección del panel y escribe tu clave de acceso. Queda guardada en tu navegador para la próxima vez.", null],
+  ["g-dashboard", "Sigue los «Primeros pasos»", "En Resumen verás una lista con lo que falta. Cada paso tiene un botón que te lleva directo. Cuando están todos en verde, ya está todo listo.", "#/"],
+  ["g-settings", "Conecta la inteligencia artificial", "En Ajustes pega tu clave de Claude (empieza por sk-ant-api03-). El panel la prueba antes de guardarla. Aquí también eliges el modo Real o Prueba.", "#/ajustes"],
+  ["g-client", "Crea un cliente", "Pulsa «Nuevo cliente», escribe el nombre y elige el tipo: B2B si vendes herramientas a casinos, o Casino si busca jugadores.", "#/clientes"],
+  ["g-brand", "Sube la marca", "Logo, colores, fondos (fotos o videos) y música. Todo eso se usa para fabricar los videos. Arrastra los archivos y listo.", null],
+  ["g-connect", "Conecta Facebook y Google", "En la pestaña Cuentas pulsa «Conectar con Facebook» o «Conectar con Google», inicia sesión y elige la cuenta. Sin copiar códigos.", null],
+  ["g-select", "Elige la cuenta y la página", "Al volver de Facebook o Google te mostramos tus cuentas publicitarias y páginas. Marca la que quieras usar y pulsa «Usar esta cuenta».", null],
+  ["g-new", "Crea una campaña", "«Nueva campaña»: escribe en tus palabras qué quieres anunciar, los países, la web de destino y el presupuesto. Elige el modo y pulsa «Crear».", null],
+  ["g-campaign", "Mira los videos y publica", "En unos minutos aparecen las variantes con sus videos en 3 formatos. Míralos, apruébalos y se publican. Puedes pausar o activar cuando quieras.", "#/campanas"],
+  ["g-autopilot", "Activa el piloto automático", "En la pestaña Piloto automático del cliente, enciende el interruptor, escribe el brief y guarda. Desde ahí la plataforma trabaja sola.", "#/piloto"],
+];
+
+async function viewGuide() {
+  setPage({ title: "Guía de uso" });
+  const step = (g, i) => html`
+    <div class="guide-step" id="paso-${i + 1}">
+      <div class="guide-text">
+        <div class="guide-n">${i + 1}</div>
+        <h3>${g[1]}</h3>
+        <p>${g[2]}</p>
+        ${g[3] ? html`<a class="btn sm" href="${g[3]}">Ir ahí ${ic("right")}</a>` : ""}
+      </div>
+      <button class="guide-img" data-act="zoom" data-src="/app/guide/${g[0]}.jpg" aria-label="Ampliar captura"><img src="/app/guide/${g[0]}.jpg" alt="${g[1]}" loading="lazy"></button>
+    </div>`;
+  const li = (items) => html`<ul class="check-list">${items.map((x) => html`<li>${ic("check")}<span>${x}</span></li>`)}</ul>`;
+  setContent(html`
+    <div class="guide-hero">
+      <div>
+        <div class="pill gold" style="margin-bottom:12px">${ic("book")} Guía rápida</div>
+        <h2>Tu primera campaña en 10 pasos</h2>
+        <p>No necesitas saber de publicidad ni de programación. Sigue los pasos en orden: cada uno tiene una captura de cómo se ve.</p>
+      </div>
+      <div class="guide-toc">${GUIDE.map((g, i) => html`<a href="#/guia" data-act="goto" data-id="paso-${i + 1}"><span>${i + 1}</span>${g[1]}</a>`)}</div>
+    </div>
+
+    <div class="guide-steps">${GUIDE.map(step)}</div>
+
+    <div class="grid g2" style="margin-top:28px">
+      <div class="card card-pad stack"><h3 style="margin:0">${ic("check")} Lo que necesitas tener</h3>
+        <div class="label">Para Facebook / Instagram</div>
+        ${li(["Una cuenta de Facebook con acceso al Business Manager del cliente", "Una cuenta publicitaria con método de pago", "Una página de Facebook de la marca"])}
+        <div class="label">Para Google / YouTube</div>
+        ${li(["Una cuenta de Google Ads con facturación activa"])}
+        <div class="label">Para la inteligencia artificial</div>
+        ${li(["Una clave de API de Claude con saldo (platform.claude.com)"])}
+        <div class="label">Solo si el cliente es un casino (B2C)</div>
+        ${li(["Licencia de juego vigente en cada país", "Autorización de Meta y certificación de Google para anuncios de juego"])}
+      </div>
+      <div class="card card-pad stack"><h3 style="margin:0">${ic("help")} Preguntas frecuentes</h3>
+        ${[
+          ["¿Cuánto tarda una campaña?", "Entre 2 y 5 minutos desde que la creas hasta tener los videos."],
+          ["¿Gasta dinero sola?", "Solo si eliges «Automático» o activas los anuncios. «Revisar antes» y «Publicar en pausa» no gastan nada."],
+          ["¿Qué es el modo Prueba?", "Simula todo sin tocar Facebook ni Google. Sirve para practicar. Se cambia en Ajustes."],
+          ["¿Qué hace el piloto automático?", "Cada cierto tiempo crea una campaña nueva con ideas distintas, la publica, apaga las variantes que no funcionan y retira la anterior."],
+          ["Mi campaña dice «Bloqueada»", "Si el cliente es Casino, falta una licencia o un permiso del país. Si en realidad vendes herramientas, cambia el cliente a tipo B2B en Marca."],
+        ].map(([q, a]) => html`<details class="faq"><summary>${q}</summary><p>${a}</p></details>`)}
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:28px" id="integraciones">
+      <div class="card-head"><div><h3>Para el administrador: activar los botones «Conectar con…» (una sola vez)</h3><p>Se hace una vez para toda la plataforma. Después cualquier cliente conecta sus cuentas con un clic.</p></div></div>
+      <div class="card-body grid g2">
+        <div class="stack">
+          <div class="row"><div class="logo meta" style="width:30px;height:30px;border-radius:8px;display:grid;place-items:center;color:#fff">${ic("meta")}</div><b>App de Meta</b></div>
+          <ol class="num-list">
+            <li>Entra a <b>developers.facebook.com</b> → <b>Mis apps</b> → <b>Crear app</b> → tipo <b>Empresa</b>.</li>
+            <li>Agrega los productos <b>Inicio de sesión con Facebook para empresas</b> y <b>Marketing API</b>.</li>
+            <li>En la configuración del inicio de sesión, pega la <b>URL de redirección</b> que ves en Ajustes → Integraciones.</li>
+            <li>En <b>Configuración → Básica</b> copia el <b>App ID</b> y el <b>App Secret</b> y pégalos en Ajustes.</li>
+            <li>Para conectar cuentas de otras empresas, solicita en <b>Revisión de la app</b> el acceso avanzado a <span class="mono">ads_management</span> y <span class="mono">pages_show_list</span>.</li>
+          </ol>
+        </div>
+        <div class="stack">
+          <div class="row"><div class="logo google" style="width:30px;height:30px;border-radius:8px;display:grid;place-items:center">${googleG}</div><b>Google</b></div>
+          <ol class="num-list">
+            <li>Entra a <b>console.cloud.google.com</b> y crea un proyecto.</li>
+            <li>En <b>APIs y servicios</b> habilita <b>Google Ads API</b> y <b>YouTube Data API v3</b>.</li>
+            <li>Configura la <b>Pantalla de consentimiento</b> (tipo Externo) y publícala.</li>
+            <li>En <b>Credenciales → Crear → ID de cliente de OAuth → Aplicación web</b>, pega la <b>URL de redirección</b> de Ajustes. Copia el Client ID y el Client secret.</li>
+            <li>En tu cuenta de administrador de Google Ads (MCC): <b>Herramientas → Centro de API</b>, solicita el <b>Developer token</b> y pégalo en Ajustes.</li>
+          </ol>
+        </div>
+      </div>
+      <div class="card-body" style="padding-top:0">
+        <div class="banner info">${ic("info")}<div class="grow"><b>Importante: dominio con HTTPS</b>Meta y Google solo permiten estos botones si el panel se abre con un dominio seguro (por ejemplo <span class="mono">https://zentrix.tudominio.com</span>), no con una IP. Apunta un subdominio a tu servidor y configura HTTPS; mientras tanto puedes conectar las cuentas en modo manual.</div></div>
+      </div>
+    </div>`);
+  const id = (location.hash.split("#")[2] || "");
+  if (id) setTimeout(() => document.getElementById(id)?.scrollIntoView({ behavior: "smooth" }), 50);
 }
 
 // ───────────────────────── overlays ─────────────────────────
@@ -1005,6 +1143,52 @@ async function openNewCampaign(tenantId) {
   </form>`);
 }
 
+// ───────────────────────── conexión con un clic ─────────────────────────
+async function openPending(pid, d) {
+  let p;
+  try { p = await GET(`/v1/oauth/pending/${pid}`); } catch (e) { return toast(e.message, "bad"); }
+  const isMeta = p.platform === "meta";
+  const b2b = d.tenant.kind === "b2b";
+  const opt = (name, o, i, sub) => html`<label class="opt ${i === 0 ? "on" : ""}"><input type="radio" name="${name}" value="${o.id}" ${i === 0 ? "checked" : ""}><span class="opt-dot"></span><div><b>${o.name || o.id}</b><div class="small muted">${sub}</div></div></label>`;
+  openOverlay(html`<form class="modal" style="width:min(560px,100%)" data-form="oauth-select" data-pid="${pid}" data-platform="${p.platform}">
+    <div class="d-head"><div class="platform"><div class="logo ${p.platform}">${isMeta ? ic("meta") : googleG}</div><div><h2>¡Conectado con ${isMeta ? "Facebook" : "Google"}!</h2><p>Último paso: elige qué usar para ${d.tenant.name}.</p></div></div></div>
+    <div class="d-body">
+      <div class="field"><label>Cuenta publicitaria</label><div class="opt-list">${p.accounts.map((a, i) => opt("account_id", a, i, html`${a.id}${a.currency ? ` · ${a.currency}` : ""}${a.extra === "manager" ? " · cuenta de administrador (MCC)" : ""}`))}</div></div>
+      ${isMeta ? html`<div class="field"><label>Página de Facebook que firmará los anuncios</label>${p.pages && p.pages.length ? html`<div class="opt-list">${p.pages.map((pg, i) => opt("page_id", pg, i, pg.extra ? "Con Instagram conectado" : "Sin Instagram"))}</div>` : html`<div class="banner warn">${ic("alert")}<div class="grow">No encontramos páginas. Crea una página de Facebook para la marca y vuelve a conectar.</div></div>`}</div>`
+        : html`<div class="field"><label>Nombre comercial en los anuncios</label><input class="input" name="business_name" maxlength="25" value="${(d.tenant.brand && d.tenant.brand.name) || d.tenant.name}"></div>`}
+      ${b2b ? "" : html`<div class="field"><label>Países donde la cuenta tiene permiso para anuncios de casino</label>${chips("certified_countries", [])}<span class="hint">${isMeta ? "Donde Meta te dio la autorización escrita para juego." : "Donde Google te dio la certificación de juegos de azar."}</span></div>`}
+    </div>
+    <div class="d-foot"><button type="button" class="btn" data-act="close">Cancelar</button><button class="btn primary" type="submit" data-busy=" Guardando…">${ic("check")} Usar esta cuenta</button></div>
+  </form>`, true);
+}
+
+function integrationsCard(integ) {
+  const warn = !integ.https || integ.ip_host;
+  const uri = (u) => html`<div class="copy-row"><span class="mono">${u}</span><button type="button" class="btn sm" data-act="copy" data-v="${u}">Copiar</button></div>`;
+  return html`<form class="card span2" data-form="integrations">
+    <div class="card-head"><div class="platform"><div class="logo" style="background:linear-gradient(135deg,#6366f1,#a855f7)">${ic("link")}</div><div><h3>Integraciones · se configuran una sola vez</h3><p>Activan los botones "Conectar con Facebook" y "Conectar con Google" para todos tus clientes.</p></div></div></div>
+    <div class="card-body stack">
+      ${warn ? html`<div class="banner warn">${ic("alert")}<div class="grow"><b>Necesitas un dominio con HTTPS</b>Meta y Google solo aceptan los botones de conexión en direcciones tipo <span class="mono">https://zentrix.tudominio.com</span>. Ahora entras por <span class="mono">${integ.public_url}</span>. Mientras tanto, conecta las cuentas en modo manual. <a href="#/guia" style="text-decoration:underline">Ver la guía</a></div></div>` : ""}
+      <div class="grid g2">
+        <div class="stack">
+          <div class="row"><div class="logo meta" style="width:28px;height:28px;border-radius:8px;display:grid;place-items:center;color:#fff">${ic("meta")}</div><b>App de Meta</b>${integ.meta.ready ? html`<span class="pill ok">${ic("check")} Lista</span>` : ""}</div>
+          <div class="field"><label>App ID</label><input class="input" name="meta_app_id" value="${integ.meta.app_id}" placeholder="1234567890"></div>
+          <div class="field"><label>App Secret</label><input class="input" name="meta_app_secret" type="password" autocomplete="off" placeholder="${integ.meta.app_secret ? integ.meta.app_secret + " (guardado)" : ""}"></div>
+          <div class="field"><label>URL de redirección <span class="muted">(pégala en tu app de Meta)</span></label>${uri(integ.meta.redirect_uri)}</div>
+        </div>
+        <div class="stack">
+          <div class="row"><div class="logo google" style="width:28px;height:28px;border-radius:8px;display:grid;place-items:center">${googleG}</div><b>Google</b>${integ.google.ready ? html`<span class="pill ok">${ic("check")} Listo</span>` : ""}</div>
+          <div class="field"><label>Client ID</label><input class="input" name="google_client_id" value="${integ.google.client_id}" placeholder="…apps.googleusercontent.com"></div>
+          <div class="field"><label>Client secret</label><input class="input" name="google_client_secret" type="password" autocomplete="off" placeholder="${integ.google.client_secret ? integ.google.client_secret + " (guardado)" : ""}"></div>
+          <div class="field"><label>Developer token de Google Ads</label><input class="input" name="google_developer_token" type="password" autocomplete="off" placeholder="${integ.google.developer_token ? integ.google.developer_token + " (guardado)" : ""}"></div>
+          <div class="field"><label>URL de redirección <span class="muted">(pégala en Google Cloud)</span></label>${uri(integ.google.redirect_uri)}</div>
+        </div>
+      </div>
+    </div>
+    <div class="d-foot" style="border-radius:0 0 var(--r) var(--r)"><a class="btn ghost" href="#/guia#integraciones">${ic("info")} ¿Cómo obtengo esto?</a><div style="flex:1"></div><button class="btn primary" type="submit" data-busy=" Guardando…">${ic("check")} Guardar integraciones</button></div>
+  </form>`;
+}
+
 // ───────────────────────── chips ─────────────────────────
 function chipsSync(box) {
   const vals = $$(".chip", box).map((c) => c.dataset.v);
@@ -1052,6 +1236,29 @@ const ACT = {
   },
   "pause": (el) => busy(el, async () => { const r = await api("POST", `/v1/campaigns/${el.dataset.id}/pause`); reportPlatforms(r, "pausados"); route(); }),
   "verify-key": (el) => busy(el, async () => { await api("POST", "/v1/settings/verify"); toast("La clave funciona correctamente"); }),
+  "rm-campaign": async (el) => {
+    if (!(await confirmBox("¿Eliminar campaña?", "Se borran sus variantes, videos y métricas de ZENTRIX. Si se publicó, los anuncios en Meta/Google quedan como están (en pausa).", "Eliminar"))) return;
+    await api("DELETE", `/v1/campaigns/${el.dataset.id}`); toast("Campaña eliminada"); location.hash = "#/campanas";
+  },
+  "rm-client": async (el) => {
+    if (!(await confirmBox(`¿Eliminar ${el.dataset.name}?`, "Se borran sus campañas, videos, licencias y credenciales de ZENTRIX. No se puede deshacer.", "Eliminar cliente"))) return;
+    await api("DELETE", `/v1/tenants/${el.dataset.id}`); S.tenants = null; toast("Cliente eliminado"); location.hash = "#/clientes";
+  },
+  "oauth": (el) => busy(el, async () => {
+    const r = await api("POST", `/v1/oauth/${el.dataset.platform}/start`, { tenant_id: el.dataset.id });
+    location.href = r.url;
+  }),
+  "goto": (el) => document.getElementById(el.dataset.id)?.scrollIntoView({ behavior: "smooth", block: "start" }),
+  "zoom": (el) => openOverlay(html`<div class="zoom" data-act="close"><img src="${el.dataset.src}" alt=""></div>`, true),
+  "copy": (el) => {
+    const v = el.dataset.v;
+    const done = () => toast("Copiado");
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(v).then(done);
+    const ta = document.createElement("textarea");
+    ta.value = v; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); done(); } finally { ta.remove(); }
+  },
   "rm-key": async () => {
     if (!(await confirmBox("¿Quitar la clave de Claude?", "Los guiones se generarán con plantillas hasta que agregues otra.", "Quitar"))) return;
     await api("DELETE", "/v1/settings/anthropic_api_key"); toast("Clave eliminada"); route();
@@ -1173,6 +1380,25 @@ const FORMS = {
     toast(cfg.enabled ? "Piloto automático activado: la primera campaña empezará en unos minutos" : "Piloto automático guardado");
     route();
   },
+  async "oauth-select"(form) {
+    const f = fd(form);
+    const body = { account_id: f.get("account_id"), page_id: f.get("page_id") || "", business_name: f.get("business_name") || "", certified_countries: (f.get("certified_countries") || "").split(",").filter(Boolean) };
+    if (!body.account_id) throw new Error("Elige una cuenta publicitaria");
+    if (form.dataset.platform === "meta" && !body.page_id) throw new Error("Elige una página de Facebook");
+    await api("POST", `/v1/oauth/pending/${form.dataset.pid}/select`, body);
+    closeOverlay();
+    S.tenants = null;
+    toast(`${form.dataset.platform === "meta" ? "Meta" : "Google"} conectado`);
+    route();
+  },
+  async integrations(form) {
+    const f = fd(form);
+    const body = {};
+    for (const k of ["meta_app_id", "meta_app_secret", "google_client_id", "google_client_secret", "google_developer_token"]) body[k] = (f.get(k) || "").trim();
+    await api("PUT", "/v1/integrations", body);
+    toast("Integraciones guardadas");
+    route();
+  },
   async "claude-key"(form) {
     await api("PUT", "/v1/settings", { anthropic_api_key: fd(form).get("key").trim() });
     toast("Clave verificada y guardada");
@@ -1236,11 +1462,21 @@ document.addEventListener("keydown", (e) => {
 
 document.addEventListener("change", async (e) => {
   const t = e.target;
+  if (t.matches(".opt input[type=radio]")) {
+    $$(`input[name="${t.name}"]`, t.form || document).forEach((r) => r.closest(".opt").classList.toggle("on", r.checked));
+  }
   if (t.matches(".choice input[type=radio]")) {
     $$(`input[name="${t.name}"]`, t.form || document).forEach((r) => r.closest(".choice").classList.toggle("on", r.checked));
   }
   if (t.matches("input[type=color]")) t.nextElementSibling.textContent = t.value;
   if (t.matches("[data-change=camp-tenant]")) { S.campTenant = t.value; S.renderCampaigns?.(); }
+  if (t.matches("[data-change=ads-mode]")) {
+    try {
+      await api("PUT", "/v1/settings", { ads_mode: t.value });
+      toast(t.value === "live" ? "Modo real: las campañas nuevas se publican en Meta y Google" : "Modo prueba: nada se publicará de verdad");
+      route();
+    } catch (err) { toast(err.message, "bad"); }
+  }
   if (t.matches("[data-upload]")) {
     const files = [...t.files];
     if (!files.length) return;

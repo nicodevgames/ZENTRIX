@@ -25,14 +25,12 @@ func (c *AdsControl) SetStatus(ctx context.Context, camp *Campaign, status strin
 	accts, _ := c.store.AdAccounts(ctx, camp.TenantID)
 	results := map[string]string{}
 	for _, acct := range accts {
-		url, ok := c.svc.Ads[acct.Platform]
-		if !ok {
-			continue
-		}
 		var refs []AdRef
 		var ids []string
+		sandbox := false
 		for _, p := range pubs {
 			if p.Platform == acct.Platform && p.CreativeID != nil {
+				sandbox = sandbox || isSandboxPub(p.ExternalIDs)
 				var ext map[string]string
 				json.Unmarshal(p.ExternalIDs, &ext)
 				refs = append(refs, AdRef{CreativeID: *p.CreativeID, ExternalIDs: ext})
@@ -40,6 +38,11 @@ func (c *AdsControl) SetStatus(ctx context.Context, camp *Campaign, status strin
 			}
 		}
 		if len(refs) == 0 {
+			continue
+		}
+		url, ok := c.svc.AdsURL(sandbox, acct.Platform)
+		if !ok {
+			results[acct.Platform] = "error: conector no configurado"
 			continue
 		}
 		creds, err := c.sealer.Open(acct.CredentialsEnc)

@@ -3,8 +3,7 @@
 #   cp .env.example .env    # completa las claves
 #   docker compose up --build
 #
-# Por defecto los anuncios van al conector SANDBOX (no gasta dinero).
-# Para publicar de verdad: ADS_META_URL=http://ads-meta:8000 y ADS_GOOGLE_URL=http://ads-google:8000 en .env
+# Los anuncios se publican de verdad en Meta y Google. El "modo prueba" (sandbox) se elige en el panel → Ajustes.
 
 x-py: &py
   restart: unless-stopped
@@ -52,8 +51,10 @@ services:
       COMPLIANCE_URL: http://compliance:8081
       CREATIVE_AI_URL: http://creative-ai:8000
       VIDEO_RENDERER_URL: http://video-renderer:8000
-      ADS_META_URL: ${ADS_META_URL:-http://ads-sandbox-meta:8000}
-      ADS_GOOGLE_URL: ${ADS_GOOGLE_URL:-http://ads-sandbox-google:8000}
+      ADS_META_URL: http://ads-meta:8000
+      ADS_GOOGLE_URL: http://ads-google:8000
+      ADS_META_SANDBOX_URL: http://ads-sandbox-meta:8000
+      ADS_GOOGLE_SANDBOX_URL: http://ads-sandbox-google:8000
       MEDIA_DIR: /data
       WORKERS: ${WORKERS:-4}
       OPTIMIZE_INTERVAL_MIN: ${OPTIMIZE_INTERVAL_MIN:-60}

@@ -60,7 +60,7 @@ func (o *Optimizer) optimize(ctx context.Context, c *Campaign) error {
 		}
 	}
 	for platform, ps := range byPlatform {
-		url, ok := o.svc.Ads[platform]
+		url, ok := o.svc.AdsURL(isSandboxPub(ps[0].ExternalIDs), platform)
 		if !ok {
 			continue
 		}

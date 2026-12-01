@@ -26,6 +26,7 @@ type API struct {
 	sealer   *Sealer
 	ctl      *AdsControl
 	apiKey   string
+	oauthKey []byte
 	mediaDir string
 }
 
@@ -45,9 +46,17 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("DELETE /v1/settings/{key}", a.deleteSetting)
 	mux.HandleFunc("POST /v1/settings/verify", a.verifySettings)
 
+	mux.HandleFunc("GET /v1/integrations", a.getIntegrations)
+	mux.HandleFunc("PUT /v1/integrations", a.putIntegrations)
+	mux.HandleFunc("POST /v1/oauth/{platform}/start", a.oauthStart)
+	mux.HandleFunc("GET /oauth/{platform}/callback", a.oauthCallback)
+	mux.HandleFunc("GET /v1/oauth/pending/{id}", a.getPending)
+	mux.HandleFunc("POST /v1/oauth/pending/{id}/select", a.selectPending)
+
 	mux.HandleFunc("GET /v1/tenants", a.listTenants)
 	mux.HandleFunc("POST /v1/tenants", a.createTenant)
 	mux.HandleFunc("GET /v1/tenants/{id}", a.getTenant)
+	mux.HandleFunc("DELETE /v1/tenants/{id}", a.deleteTenant)
 	mux.HandleFunc("PATCH /v1/tenants/{id}", a.updateTenant)
 	mux.HandleFunc("POST /v1/tenants/{id}/licenses", a.addLicense)
 	mux.HandleFunc("DELETE /v1/tenants/{id}/licenses/{lid}", a.deleteLicense)
@@ -59,6 +68,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("POST /v1/campaigns", a.createCampaign)
 	mux.HandleFunc("GET /v1/campaigns", a.listCampaigns)
 	mux.HandleFunc("GET /v1/campaigns/{id}", a.getCampaign)
+	mux.HandleFunc("DELETE /v1/campaigns/{id}", a.deleteCampaign)
 	mux.HandleFunc("POST /v1/campaigns/{id}/approve", a.approveCampaign)
 	mux.HandleFunc("POST /v1/campaigns/{id}/retry", a.retryCampaign)
 	mux.HandleFunc("POST /v1/campaigns/{id}/activate", a.setAdsStatus("ACTIVE"))
@@ -82,7 +92,8 @@ func securityHeaders(next http.Handler) http.Handler {
 
 func (a *API) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" || r.URL.Path == "/" || strings.HasPrefix(r.URL.Path, "/app/") {
+		// Públicos: el panel estático y el regreso de Meta/Google (protegido por state firmado).
+		if r.URL.Path == "/healthz" || r.URL.Path == "/" || strings.HasPrefix(r.URL.Path, "/app/") || strings.HasPrefix(r.URL.Path, "/oauth/") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -133,7 +144,7 @@ func (a *API) overview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _, err = a.store.GetSetting(r.Context(), SettingAnthropicKey)
-	writeJSON(w, 200, map[string]any{"overview": o, "claude_configured": err == nil})
+	writeJSON(w, 200, map[string]any{"overview": o, "claude_configured": err == nil, "ads_mode": a.store.AdsMode(r.Context())})
 }
 
 // ---------- ajustes ----------
@@ -152,6 +163,7 @@ func (a *API) getSettings(w http.ResponseWriter, r *http.Request) {
 			out["anthropic_api_key"] = map[string]any{"configured": true, "hint": maskKey(string(plain)), "updated_at": t}
 		}
 	}
+	out["ads_mode"] = a.store.AdsMode(r.Context())
 	writeJSON(w, 200, out)
 }
 
@@ -172,12 +184,27 @@ func (a *API) verifyClaudeKey(r *http.Request, key string) (int, error) {
 
 func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		AnthropicAPIKey string `json:"anthropic_api_key"`
+		AnthropicAPIKey *string `json:"anthropic_api_key"`
+		AdsMode         *string `json:"ads_mode"`
 	}
 	if !decode(w, r, &in) {
 		return
 	}
-	k := strings.TrimSpace(in.AnthropicAPIKey)
+	if in.AdsMode != nil {
+		if *in.AdsMode != "live" && *in.AdsMode != "sandbox" {
+			writeErr(w, 400, errors.New("ads_mode debe ser live o sandbox"))
+			return
+		}
+		if err := a.store.SetSetting(r.Context(), SettingAdsMode, []byte(*in.AdsMode)); err != nil {
+			storeErr(w, err)
+			return
+		}
+	}
+	if in.AnthropicAPIKey == nil {
+		a.getSettings(w, r)
+		return
+	}
+	k := strings.TrimSpace(*in.AnthropicAPIKey)
 	if !strings.HasPrefix(k, "sk-ant-") || len(k) < 40 {
 		writeErr(w, 400, errors.New("eso no parece una clave de API de Claude: debe empezar por sk-ant-api03- (créala en platform.claude.com → API Keys)"))
 		return
@@ -669,4 +696,46 @@ func tenantKind(k string) (string, error) {
 		return "b2b", nil
 	}
 	return "", errors.New("tipo inválido: operator o b2b")
+}
+
+// deleteTenant borra el cliente y todo lo suyo en ZENTRIX. Lo ya publicado en
+// Meta/Google no se toca: por eso se exige que no haya anuncios activos.
+func (a *API) deleteTenant(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var active int
+	a.store.db.QueryRow(ctx, `SELECT count(*) FROM publications p JOIN campaigns c ON c.id=p.campaign_id
+		WHERE c.tenant_id=$1 AND p.creative_id IS NOT NULL AND p.status='active'`, r.PathValue("id")).Scan(&active)
+	if active > 0 {
+		writeErr(w, 409, fmt.Errorf("el cliente tiene %d anuncios activos: páusalos antes de eliminarlo", active))
+		return
+	}
+	if err := a.store.DeleteTenant(ctx, r.PathValue("id")); err != nil {
+		storeErr(w, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (a *API) deleteCampaign(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	c, err := a.store.GetCampaign(ctx, id)
+	if err != nil {
+		storeErr(w, err)
+		return
+	}
+	if IN := map[string]bool{"generating": true, "rendering": true, "publishing": true}; IN[c.Status] {
+		writeErr(w, 409, errors.New("la campaña se está procesando; espera a que termine"))
+		return
+	}
+	if n, _ := a.ctl.ActiveAds(ctx, id); n > 0 {
+		writeErr(w, 409, fmt.Errorf("la campaña tiene %d anuncios activos: páusalos antes de eliminarla", n))
+		return
+	}
+	if err := a.store.DeleteCampaign(ctx, id); err != nil {
+		storeErr(w, err)
+		return
+	}
+	os.RemoveAll(filepath.Join(a.mediaDir, "videos", id))
+	w.WriteHeader(204)
 }

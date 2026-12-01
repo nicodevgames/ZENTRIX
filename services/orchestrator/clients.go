@@ -17,7 +17,8 @@ type Services struct {
 	Compliance    string
 	CreativeAI    string
 	VideoRenderer string
-	Ads           map[string]string // plataforma -> URL del conector
+	Ads           map[string]string // plataforma -> URL del conector real
+	Sandbox       map[string]string // plataforma -> URL del conector de prueba
 	http          *http.Client
 }
 
@@ -254,4 +255,22 @@ type StatusRequest struct {
 	Account     AccountRef      `json:"account"`
 	Ads         []AdRef         `json:"ads"`
 	Status      string          `json:"status"` // ACTIVE | PAUSED
+}
+
+// AdsURL devuelve el conector según el modo. Lo publicado en modo prueba siempre
+// se gestiona con el sandbox, aunque después se cambie a modo real.
+func (s *Services) AdsURL(sandbox bool, platform string) (string, bool) {
+	m := s.Ads
+	if sandbox {
+		m = s.Sandbox
+	}
+	u, ok := m[platform]
+	return u, ok
+}
+
+// isSandboxPub indica si una publicación se hizo en modo prueba.
+func isSandboxPub(ext json.RawMessage) bool {
+	var m map[string]string
+	json.Unmarshal(ext, &m)
+	return m["_sandbox"] == "1"
 }

@@ -527,3 +527,33 @@ func (s *Store) Overview(ctx context.Context) (*Overview, error) {
 	}
 	return o, rows.Err()
 }
+
+// ---------- modo de publicación ----------
+
+const SettingAdsMode = "ads_mode" // "live" | "sandbox" (no es secreto: se guarda en claro)
+
+var DefaultAdsMode = "live"
+
+func (s *Store) AdsMode(ctx context.Context) string {
+	b, _, err := s.GetSetting(ctx, SettingAdsMode)
+	if err != nil || (string(b) != "live" && string(b) != "sandbox") {
+		return DefaultAdsMode
+	}
+	return string(b)
+}
+
+func (s *Store) DeleteTenant(ctx context.Context, id string) error {
+	tag, err := s.db.Exec(ctx, `DELETE FROM tenants WHERE id=$1`, id)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (s *Store) DeleteCampaign(ctx context.Context, id string) error {
+	tag, err := s.db.Exec(ctx, `DELETE FROM campaigns WHERE id=$1`, id)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}

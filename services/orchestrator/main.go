@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"log/slog"
 	"net/http"
 	"os"
@@ -47,6 +48,9 @@ func main() {
 	sealer, err := NewSealer(os.Getenv("MASTER_KEY"))
 	must(err, "MASTER_KEY")
 
+	if m := os.Getenv("ADS_DEFAULT_MODE"); m == "sandbox" || m == "live" {
+		DefaultAdsMode = m
+	}
 	store, err := OpenStore(ctx, env("DATABASE_URL", "postgres://zentrix:zentrix@localhost:5432/zentrix"))
 	must(err, "postgres")
 	must(store.Migrate(ctx), "migraciones")
@@ -63,6 +67,10 @@ func main() {
 		Ads: map[string]string{
 			"meta":   env("ADS_META_URL", "http://localhost:8084"),
 			"google": env("ADS_GOOGLE_URL", "http://localhost:8085"),
+		},
+		Sandbox: map[string]string{
+			"meta":   env("ADS_META_SANDBOX_URL", env("ADS_META_URL", "http://localhost:8084")),
+			"google": env("ADS_GOOGLE_SANDBOX_URL", env("ADS_GOOGLE_URL", "http://localhost:8085")),
 		},
 		http: &http.Client{},
 	}
@@ -87,7 +95,8 @@ func main() {
 	auto := &Autopilot{store: store, ctl: ctl, interval: time.Duration(envInt("AUTOPILOT_INTERVAL_MIN", 10)) * time.Minute}
 	go auto.Run(ctx)
 
-	api := &API{store: store, svc: svc, sealer: sealer, ctl: ctl, apiKey: apiKey, mediaDir: env("MEDIA_DIR", "/data")}
+	oauthKey := sha256.Sum256([]byte("zentrix-oauth-state:" + os.Getenv("MASTER_KEY")))
+	api := &API{store: store, svc: svc, sealer: sealer, ctl: ctl, apiKey: apiKey, oauthKey: oauthKey[:], mediaDir: env("MEDIA_DIR", "/data")}
 	srv := &http.Server{Addr: env("ADDR", ":8080"), Handler: api.Routes(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
