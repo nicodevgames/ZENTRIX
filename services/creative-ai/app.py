@@ -116,6 +116,22 @@ Brief del cliente:
 
 
 def _call(user: str) -> BaseModel:
+    try:
+        return _call_api(user)
+    except anthropic.AuthenticationError:
+        raise HTTPException(502, "Claude: ANTHROPIC_API_KEY inválida o revocada")
+    except anthropic.PermissionDeniedError as e:
+        raise HTTPException(502, f"Claude: permiso denegado: {e.message}")
+    except anthropic.RateLimitError:
+        raise HTTPException(503, "Claude: límite de uso alcanzado, reintenta en unos minutos")
+    except anthropic.APIStatusError as e:
+        log.error("Claude API %s: %s", e.status_code, e.message)
+        raise HTTPException(502, f"Claude API {e.status_code}: {e.message}")
+    except anthropic.APIConnectionError as e:
+        raise HTTPException(502, f"Claude: no se pudo conectar: {e}")
+
+
+def _call_api(user: str) -> BaseModel:
     resp = client.beta.messages.parse(
         model=MODEL,
         max_tokens=16000,
