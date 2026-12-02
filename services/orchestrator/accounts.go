@@ -153,7 +153,7 @@ func (h *HealthMonitor) Check(ctx context.Context, a *AdAccount) string {
 	}
 	var out accountStatusResp
 	if err := h.svc.post(ctx, url+"/v1/account-status", 90*time.Second, map[string]any{
-		"credentials": creds, "account": AccountRef{ExternalID: a.ExternalID, Config: a.Config},
+		"credentials": json.RawMessage(creds), "account": AccountRef{ExternalID: a.ExternalID, Config: a.Config},
 	}, &out); err != nil {
 		out = accountStatusResp{Status: "error", Detail: truncate(err.Error(), 300)}
 	}

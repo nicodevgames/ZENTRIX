@@ -19,6 +19,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from google.ads.googleads.client import GoogleAdsClient
 from google.ads.googleads.errors import GoogleAdsException
@@ -40,6 +41,12 @@ LANGUAGE_CONSTANTS = {"es": "1003", "en": "1000", "pt": "1014", "fr": "1002", "i
 AGE_RANGES = ["AGE_RANGE_18_24", "AGE_RANGE_25_34", "AGE_RANGE_35_44", "AGE_RANGE_45_54", "AGE_RANGE_55_64", "AGE_RANGE_65_UP"]
 
 app = FastAPI(title="ZENTRIX ads-google")
+
+
+@app.exception_handler(RequestValidationError)
+async def _invalid(_req, exc: RequestValidationError):
+    """Errores de validación sin repetir los datos recibidos (pueden contener tokens)."""
+    return JSONResponse(status_code=422, content={"detail": [{"loc": e.get("loc"), "msg": e.get("msg")} for e in exc.errors()]})
 
 
 @app.exception_handler(Exception)

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -55,7 +56,7 @@ func (s *Services) post(ctx context.Context, url string, timeout time.Duration, 
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("%s -> HTTP %d: %s", url, resp.StatusCode, truncate(string(raw), 600))
+		return fmt.Errorf("%s -> HTTP %d: %s", url, resp.StatusCode, truncate(safeErrorBody(raw), 600))
 	}
 	if out == nil {
 		return nil
@@ -384,4 +385,35 @@ func orientation(w, h int) string {
 		return "vertical"
 	}
 	return "cuadrado"
+}
+
+// safeErrorBody evita que un error de validación (HTTP 422 de FastAPI) repita los datos
+// enviados, que pueden incluir tokens: se conserva solo el campo y el mensaje.
+func safeErrorBody(raw []byte) string {
+	var body struct {
+		Detail json.RawMessage `json:"detail"`
+	}
+	if json.Unmarshal(raw, &body) != nil || len(body.Detail) == 0 {
+		return string(raw)
+	}
+	var items []struct {
+		Loc []any  `json:"loc"`
+		Msg string `json:"msg"`
+	}
+	if json.Unmarshal(body.Detail, &items) == nil && len(items) > 0 {
+		parts := make([]string, 0, len(items))
+		for _, it := range items {
+			loc := make([]string, 0, len(it.Loc))
+			for _, l := range it.Loc {
+				loc = append(loc, fmt.Sprint(l))
+			}
+			parts = append(parts, strings.Join(loc, ".")+": "+it.Msg)
+		}
+		return "datos inválidos: " + strings.Join(parts, "; ")
+	}
+	var msg string
+	if json.Unmarshal(body.Detail, &msg) == nil {
+		return msg
+	}
+	return string(raw)
 }

@@ -872,7 +872,7 @@ func (a *API) metaPixels(w http.ResponseWriter, r *http.Request) {
 		}
 		url, _ := a.svc.AdsURL(a.store.AdsMode(ctx) == "sandbox", "meta")
 		var out json.RawMessage
-		if err := a.svc.post(ctx, url+"/v1/pixels", time.Minute, map[string]any{"credentials": creds, "account": AccountRef{ExternalID: ac.ExternalID, Config: ac.Config}}, &out); err != nil {
+		if err := a.svc.post(ctx, url+"/v1/pixels", time.Minute, map[string]any{"credentials": json.RawMessage(creds), "account": AccountRef{ExternalID: ac.ExternalID, Config: ac.Config}}, &out); err != nil {
 			writeErr(w, 502, err)
 			return
 		}

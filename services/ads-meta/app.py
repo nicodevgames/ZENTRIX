@@ -23,6 +23,7 @@ from facebook_business.api import FacebookAdsApi
 from facebook_business.exceptions import FacebookRequestError
 from facebook_business.session import FacebookSession
 from fastapi import FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -59,6 +60,12 @@ def _optimization(goal: str, cfg: dict, warnings: list[str]) -> tuple[str, dict]
     return "OUTCOME_TRAFFIC", {"optimization_goal": "LINK_CLICKS"}
 
 app = FastAPI(title="ZENTRIX ads-meta")
+
+
+@app.exception_handler(RequestValidationError)
+async def _invalid(_req, exc: RequestValidationError):
+    """Errores de validación sin repetir los datos recibidos (pueden contener tokens)."""
+    return JSONResponse(status_code=422, content={"detail": [{"loc": e.get("loc"), "msg": e.get("msg")} for e in exc.errors()]})
 
 
 @app.exception_handler(Exception)
