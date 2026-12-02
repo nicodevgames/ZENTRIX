@@ -53,24 +53,22 @@ func (o *Optimizer) optimize(ctx context.Context, c *Campaign) error {
 	if err != nil {
 		return err
 	}
-	byPlatform := map[string][]Publication{}
+	byAccount := map[string][]Publication{}
+	acctByID := map[string]*AdAccount{}
 	for _, p := range pubs {
-		if p.CreativeID != nil {
-			byPlatform[p.Platform] = append(byPlatform[p.Platform], p)
-		}
-	}
-	for platform, ps := range byPlatform {
-		url, ok := o.svc.AdsURL(isSandboxPub(ps[0].ExternalIDs), platform)
-		if !ok {
+		if p.CreativeID == nil {
 			continue
 		}
-		var acct *AdAccount
-		for i := range accts {
-			if accts[i].Platform == platform {
-				acct = &accts[i]
-			}
+		if a := accountForPub(accts, p); a != nil {
+			byAccount[a.ID] = append(byAccount[a.ID], p)
+			acctByID[a.ID] = a
 		}
-		if acct == nil {
+	}
+	for accID, ps := range byAccount {
+		acct := acctByID[accID]
+		platform := acct.Platform
+		url, ok := o.svc.AdsURL(isSandboxPub(ps[0].ExternalIDs), platform)
+		if !ok {
 			continue
 		}
 		creds, err := o.sealer.Open(acct.CredentialsEnc)

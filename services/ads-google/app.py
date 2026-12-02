@@ -457,3 +457,33 @@ def accounts(req: AccountsRequest):
     except GoogleAdsException as e:
         raise _ads_error(e)
     return {"accounts": out}
+
+
+class AccountStatusRequest(BaseModel):
+    credentials: Credentials
+    account: Account
+
+
+@app.post("/v1/account-status")
+def account_status(req: AccountStatusRequest):
+    """Estado de la cuenta de Google Ads: ENABLED, SUSPENDED, CANCELED, CLOSED."""
+    try:
+        client = _client(req.credentials)
+    except HTTPException as e:
+        return {"status": "error", "detail": str(e.detail), "name": ""}
+    try:
+        rows = client.get_service("GoogleAdsService").search(
+            customer_id=_cid(req.account.external_id),
+            query="SELECT customer.status, customer.descriptive_name FROM customer LIMIT 1")
+        for row in rows:
+            st = row.customer.status.name
+            status = {"ENABLED": "active", "SUSPENDED": "disabled", "CANCELED": "closed", "CLOSED": "closed"}.get(st, "unknown")
+            detail = {"disabled": "Google suspendió la cuenta (revisa los avisos de políticas o de facturación)",
+                      "closed": "cuenta cancelada o cerrada"}.get(status, "")
+            return {"status": status, "detail": detail, "name": row.customer.descriptive_name}
+    except GoogleAdsException as e:
+        msg = "; ".join(err.message for err in e.failure.errors)[:300]
+        if "DEVELOPER_TOKEN" in str(e.failure) or "developer token" in msg.lower():
+            return {"status": "error", "detail": f"developer token sin acceso a producción todavía: {msg}", "name": ""}
+        return {"status": "error", "detail": f"Google Ads: {msg}", "name": ""}
+    return {"status": "unknown", "detail": "", "name": ""}

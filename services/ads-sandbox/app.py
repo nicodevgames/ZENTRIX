@@ -70,3 +70,14 @@ def status(req: dict):
 @app.post("/v1/pixels")
 def pixels(req: dict):
     return {"pixels": [{"id": "1234567890", "name": "Píxel de prueba", "last_fired_time": ""}]}
+
+
+@app.post("/v1/account-status")
+def account_status(req: dict):
+    """Simulación: una cuenta cuyo ID contiene "disabled" o "payment" aparece con ese problema."""
+    ext = str(req.get("account", {}).get("external_id", ""))
+    if "disabled" in ext:
+        return {"status": "disabled", "detail": "incumplimiento de las políticas de publicidad (simulado)", "name": ext}
+    if "payment" in ext:
+        return {"status": "payment", "detail": "saldo sin pagar (simulado)", "name": ext}
+    return {"status": "active", "detail": "", "name": ext}

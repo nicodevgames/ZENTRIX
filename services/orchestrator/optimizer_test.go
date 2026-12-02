@@ -80,3 +80,33 @@ func TestClassifyAngles(t *testing.T) {
 		t.Errorf("conversiones: %+v", st2)
 	}
 }
+
+func TestPickAccount(t *testing.T) {
+	accts := []AdAccount{
+		{ID: "a", Platform: "meta", Health: "active"},
+		{ID: "b", Platform: "meta", IsDefault: true, Health: "disabled", HealthDetail: "políticas"},
+		{ID: "c", Platform: "google", Health: "unknown"},
+	}
+	// La principal está deshabilitada: NO salta sola a otra cuenta.
+	if _, err := pickAccount(accts, "meta", nil); err == nil {
+		t.Fatal("no debe publicar en una cuenta deshabilitada ni saltar sola a otra")
+	}
+	// El usuario eligió explícitamente otra cuenta sana del cliente.
+	if a, err := pickAccount(accts, "meta", map[string]string{"meta": "a"}); err != nil || a.ID != "a" {
+		t.Fatalf("debe respetar la cuenta elegida: %v %v", a, err)
+	}
+	if a, err := pickAccount(accts, "google", nil); err != nil || a.ID != "c" {
+		t.Fatalf("google: %v %v", a, err)
+	}
+	if _, err := pickAccount(accts, "tiktok", nil); err == nil {
+		t.Fatal("sin cuenta debe fallar")
+	}
+	// Publicaciones antiguas sin cuenta registrada: se usa la principal.
+	if got := accountForPub(accts, Publication{Platform: "meta"}); got == nil || got.ID != "b" {
+		t.Fatalf("accountForPub: %v", got)
+	}
+	id := "a"
+	if got := accountForPub(accts, Publication{Platform: "meta", AdAccountID: &id}); got == nil || got.ID != "a" {
+		t.Fatalf("accountForPub con id: %v", got)
+	}
+}

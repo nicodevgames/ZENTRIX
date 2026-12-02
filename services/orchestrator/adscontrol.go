@@ -23,44 +23,60 @@ func (c *AdsControl) ActiveAds(ctx context.Context, campaignID string) (int, err
 func (c *AdsControl) SetStatus(ctx context.Context, camp *Campaign, status string) map[string]string {
 	pubs, _ := c.store.Publications(ctx, camp.ID)
 	accts, _ := c.store.AdAccounts(ctx, camp.TenantID)
+	type group struct {
+		acct    *AdAccount
+		refs    []AdRef
+		ids     []string
+		sandbox bool
+	}
+	groups := map[string]*group{}
+	var order []string
 	results := map[string]string{}
-	for _, acct := range accts {
-		var refs []AdRef
-		var ids []string
-		sandbox := false
-		for _, p := range pubs {
-			if p.Platform == acct.Platform && p.CreativeID != nil {
-				sandbox = sandbox || isSandboxPub(p.ExternalIDs)
-				var ext map[string]string
-				json.Unmarshal(p.ExternalIDs, &ext)
-				refs = append(refs, AdRef{CreativeID: *p.CreativeID, ExternalIDs: ext})
-				ids = append(ids, p.ID)
-			}
-		}
-		if len(refs) == 0 {
+	for _, p := range pubs {
+		if p.CreativeID == nil {
 			continue
 		}
-		url, ok := c.svc.AdsURL(sandbox, acct.Platform)
+		acct := accountForPub(accts, p)
+		if acct == nil {
+			results[p.Platform] = "error: la cuenta con la que se publicó ya no está conectada"
+			continue
+		}
+		g := groups[acct.ID]
+		if g == nil {
+			g = &group{acct: acct}
+			groups[acct.ID] = g
+			order = append(order, acct.ID)
+		}
+		var ext map[string]string
+		json.Unmarshal(p.ExternalIDs, &ext)
+		g.refs = append(g.refs, AdRef{CreativeID: *p.CreativeID, ExternalIDs: ext})
+		g.ids = append(g.ids, p.ID)
+		g.sandbox = g.sandbox || isSandboxPub(p.ExternalIDs)
+	}
+	for _, id := range order {
+		g := groups[id]
+		key := g.acct.Platform
+		url, ok := c.svc.AdsURL(g.sandbox, g.acct.Platform)
 		if !ok {
-			results[acct.Platform] = "error: conector no configurado"
+			results[key] = "error: conector no configurado"
 			continue
 		}
-		creds, err := c.sealer.Open(acct.CredentialsEnc)
+		creds, err := c.sealer.Open(g.acct.CredentialsEnc)
 		if err != nil {
-			results[acct.Platform] = "error: credenciales"
+			results[key] = "error: credenciales"
 			continue
 		}
 		err = c.svc.post(ctx, url+"/v1/status", 2*time.Minute, StatusRequest{
-			Credentials: creds, Account: AccountRef{ExternalID: acct.ExternalID, Config: acct.Config}, Ads: refs, Status: status,
+			Credentials: creds, Account: AccountRef{ExternalID: g.acct.ExternalID, Config: g.acct.Config}, Ads: g.refs, Status: status,
 		}, nil)
 		if err != nil {
-			results[acct.Platform] = "error: " + err.Error()
+			results[key] = "error: " + err.Error()
 			continue
 		}
-		for _, id := range ids {
+		for _, id := range g.ids {
 			c.store.UpdatePublication(ctx, id, strings.ToLower(status), nil)
 		}
-		results[acct.Platform] = strings.ToLower(status)
+		results[key] = strings.ToLower(status)
 	}
 	c.store.LogEvent(ctx, camp.ID, "status_"+strings.ToLower(status), results)
 	return results

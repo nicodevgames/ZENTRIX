@@ -76,7 +76,8 @@ func (p *Pipeline) fail(ctx context.Context, c *Campaign, err error) {
 }
 
 // complianceTenant arma la información regulatoria del operador.
-func (p *Pipeline) complianceTenant(ctx context.Context, tenantID string) (ComplianceTenant, []AdAccount, error) {
+func (p *Pipeline) complianceTenant(ctx context.Context, c *Campaign) (ComplianceTenant, []AdAccount, error) {
+	tenantID := c.TenantID
 	lics, err := p.store.Licenses(ctx, tenantID)
 	if err != nil {
 		return ComplianceTenant{}, nil, err
@@ -89,14 +90,17 @@ func (p *Pipeline) complianceTenant(ctx context.Context, tenantID string) (Compl
 	for _, l := range lics {
 		ct.Licenses = append(ct.Licenses, ComplianceLicense{Jurisdiction: l.Jurisdiction, ExpiresAt: l.ExpiresAt})
 	}
-	for _, a := range accts {
-		ct.PlatformCertifications[a.Platform] = a.CertifiedCountries
+	// Certificaciones de juego: las de la cuenta que usará la campaña en cada plataforma.
+	for _, platform := range c.Platforms {
+		if a, err := pickAccount(accts, platform, c.AdAccountIDs); err == nil {
+			ct.PlatformCertifications[platform] = a.CertifiedCountries
+		}
 	}
 	return ct, accts, nil
 }
 
 func (p *Pipeline) precheck(ctx context.Context, c *Campaign) (*ComplianceResponse, ComplianceTenant, []AdAccount, error) {
-	ct, accts, err := p.complianceTenant(ctx, c.TenantID)
+	ct, accts, err := p.complianceTenant(ctx, c)
 	if err != nil {
 		return nil, ct, nil, err
 	}
@@ -133,9 +137,19 @@ func blocking(vs []Violation) []Violation {
 func (p *Pipeline) produce(ctx context.Context, c *Campaign) error {
 	p.store.LogEvent(ctx, c.ID, "started", nil)
 
-	pre, ct, _, err := p.precheck(ctx, c)
+	pre, ct, accts, err := p.precheck(ctx, c)
 	if err != nil {
 		return fmt.Errorf("compliance: %w", err)
+	}
+	// Si ninguna plataforma tiene una cuenta utilizable, se avisa ya (sin gastar IA ni render).
+	var accErrs []string
+	for _, platform := range c.Platforms {
+		if _, err := pickAccount(accts, platform, c.AdAccountIDs); err != nil {
+			accErrs = append(accErrs, err.Error())
+		}
+	}
+	if len(accErrs) == len(c.Platforms) && len(accErrs) > 0 {
+		return errors.New(strings.Join(accErrs, "; "))
 	}
 	// La edad mínima de segmentación nunca baja de lo que exige la jurisdicción más estricta.
 	ageMin := max(c.AgeMin, pre.RequiredAgeMin)
@@ -347,14 +361,9 @@ func (p *Pipeline) publish(ctx context.Context, c *Campaign) error {
 			failures = append(failures, platform+": conector no configurado")
 			continue
 		}
-		var acct *AdAccount
-		for i := range accts {
-			if accts[i].Platform == platform {
-				acct = &accts[i]
-			}
-		}
-		if acct == nil {
-			failures = append(failures, platform+": el operador no conectó su cuenta")
+		acct, err := pickAccount(accts, platform, c.AdAccountIDs)
+		if err != nil {
+			failures = append(failures, err.Error())
 			continue
 		}
 		creds, err := p.sealer.Open(acct.CredentialsEnc)
@@ -389,13 +398,14 @@ func (p *Pipeline) publish(ctx context.Context, c *Campaign) error {
 			}
 		}
 		campIDs, _ := json.Marshal(out.CampaignExternalIDs)
-		p.store.AddPublication(ctx, &Publication{CampaignID: c.ID, Platform: platform, ExternalIDs: campIDs, Status: "campaign"})
+		acctID := acct.ID
+		p.store.AddPublication(ctx, &Publication{CampaignID: c.ID, Platform: platform, ExternalIDs: campIDs, Status: "campaign", AdAccountID: &acctID})
 		for _, ad := range out.Ads {
 			ids, _ := json.Marshal(ad.ExternalIDs)
 			cid := ad.CreativeID
-			p.store.AddPublication(ctx, &Publication{CampaignID: c.ID, CreativeID: &cid, Platform: platform, ExternalIDs: ids, Status: strings.ToLower(ad.Status)})
+			p.store.AddPublication(ctx, &Publication{CampaignID: c.ID, CreativeID: &cid, Platform: platform, ExternalIDs: ids, Status: strings.ToLower(ad.Status), AdAccountID: &acctID})
 		}
-		p.store.LogEvent(ctx, c.ID, "published", map[string]any{"platform": platform, "ads": len(out.Ads), "warnings": out.Warnings})
+		p.store.LogEvent(ctx, c.ID, "published", map[string]any{"platform": platform, "ads": len(out.Ads), "warnings": out.Warnings, "account": accountName(acct)})
 		published++
 	}
 	if published == 0 {

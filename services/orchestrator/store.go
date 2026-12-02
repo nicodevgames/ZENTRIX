@@ -106,30 +106,37 @@ type AdAccount struct {
 	Config             json.RawMessage `json:"config"`
 	CredentialsEnc     []byte          `json:"-"`
 	CertifiedCountries []string        `json:"certified_countries"`
+	Label              string          `json:"label"`
+	IsDefault          bool            `json:"is_default"`
+	Health             string          `json:"health"`
+	HealthDetail       string          `json:"health_detail"`
+	HealthCheckedAt    *time.Time      `json:"health_checked_at"`
+	SharedWith         int             `json:"shared_with"` // otros clientes que usan la misma cuenta
 }
 
 type Campaign struct {
-	ID                string          `json:"id"`
-	TenantID          string          `json:"tenant_id"`
-	Name              string          `json:"name"`
-	Brief             json.RawMessage `json:"brief"`
-	Countries         []string        `json:"countries"`
-	Platforms         []string        `json:"platforms"`
-	Language          string          `json:"language"`
-	LandingURL        string          `json:"landing_url"`
-	DailyBudgetCents  int64           `json:"daily_budget_cents"`
-	Currency          string          `json:"currency"`
-	Variants          int             `json:"variants"`
-	AgeMin            int             `json:"age_min"`
-	AutoPublish       bool            `json:"auto_publish"`
-	ActivateOnPublish bool            `json:"activate_on_publish"`
-	Status            string          `json:"status"`
-	Goal              string          `json:"goal"`          // clicks | leads | registrations | purchases
-	CreativeMode      string          `json:"creative_mode"` // ai | mix | own
-	OwnAssets         []string        `json:"own_assets"`
-	Error             string          `json:"error"`
-	CreatedAt         time.Time       `json:"created_at"`
-	UpdatedAt         time.Time       `json:"updated_at"`
+	ID                string            `json:"id"`
+	TenantID          string            `json:"tenant_id"`
+	Name              string            `json:"name"`
+	Brief             json.RawMessage   `json:"brief"`
+	Countries         []string          `json:"countries"`
+	Platforms         []string          `json:"platforms"`
+	Language          string            `json:"language"`
+	LandingURL        string            `json:"landing_url"`
+	DailyBudgetCents  int64             `json:"daily_budget_cents"`
+	Currency          string            `json:"currency"`
+	Variants          int               `json:"variants"`
+	AgeMin            int               `json:"age_min"`
+	AutoPublish       bool              `json:"auto_publish"`
+	ActivateOnPublish bool              `json:"activate_on_publish"`
+	Status            string            `json:"status"`
+	Goal              string            `json:"goal"`          // clicks | leads | registrations | purchases
+	CreativeMode      string            `json:"creative_mode"` // ai | mix | own
+	OwnAssets         []string          `json:"own_assets"`
+	AdAccountIDs      map[string]string `json:"ad_account_ids"` // plataforma -> cuenta elegida ("" = la principal)
+	Error             string            `json:"error"`
+	CreatedAt         time.Time         `json:"created_at"`
+	UpdatedAt         time.Time         `json:"updated_at"`
 }
 
 type Creative struct {
@@ -152,6 +159,7 @@ type Publication struct {
 	Status      string          `json:"status"`
 	Metrics     json.RawMessage `json:"metrics"`
 	UpdatedAt   time.Time       `json:"updated_at"`
+	AdAccountID *string         `json:"ad_account_id"`
 }
 
 // ---------- tenants ----------
@@ -191,40 +199,132 @@ func (s *Store) Licenses(ctx context.Context, tenantID string) ([]License, error
 	})
 }
 
-func (s *Store) UpsertAdAccount(ctx context.Context, a *AdAccount) error {
+// SaveAdAccount crea una cuenta, o la actualiza si trae ID o si la misma cuenta externa ya estaba conectada.
+// La primera cuenta de cada plataforma queda como principal.
+func (s *Store) SaveAdAccount(ctx context.Context, a *AdAccount) error {
 	if len(a.Config) == 0 {
 		a.Config = json.RawMessage(`{}`)
 	}
+	if a.CertifiedCountries == nil {
+		a.CertifiedCountries = []string{}
+	}
+	if a.ID != "" {
+		tag, err := s.db.Exec(ctx, `UPDATE ad_accounts SET external_id=$3, config=$4, credentials_enc=$5, certified_countries=$6, label=$7,
+			health=CASE WHEN external_id=$3 AND credentials_enc=$5 THEN health ELSE 'unknown' END
+			WHERE id=$1 AND tenant_id=$2`,
+			a.ID, a.TenantID, a.ExternalID, a.Config, a.CredentialsEnc, a.CertifiedCountries, a.Label)
+		if err == nil && tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return err
+	}
 	return s.db.QueryRow(ctx, `
-		INSERT INTO ad_accounts(tenant_id, platform, external_id, config, credentials_enc, certified_countries)
-		VALUES ($1,$2,$3,$4,$5,$6)
-		ON CONFLICT (tenant_id, platform) DO UPDATE SET external_id=EXCLUDED.external_id, config=EXCLUDED.config,
-			credentials_enc=EXCLUDED.credentials_enc, certified_countries=EXCLUDED.certified_countries
-		RETURNING id`,
-		a.TenantID, a.Platform, a.ExternalID, a.Config, a.CredentialsEnc, a.CertifiedCountries).Scan(&a.ID)
+		INSERT INTO ad_accounts(tenant_id, platform, external_id, config, credentials_enc, certified_countries, label, is_default)
+		VALUES ($1,$2,$3,$4,$5,$6,$7, NOT EXISTS (SELECT 1 FROM ad_accounts WHERE tenant_id=$1 AND platform=$2))
+		ON CONFLICT (tenant_id, platform, external_id) DO UPDATE SET config=EXCLUDED.config, credentials_enc=EXCLUDED.credentials_enc,
+			certified_countries=EXCLUDED.certified_countries, label=COALESCE(NULLIF(EXCLUDED.label,''), ad_accounts.label), health='unknown'
+		RETURNING id, is_default`,
+		a.TenantID, a.Platform, a.ExternalID, a.Config, a.CredentialsEnc, a.CertifiedCountries, a.Label).Scan(&a.ID, &a.IsDefault)
+}
+
+const adAccountCols = `id, tenant_id, platform, external_id, config, credentials_enc, certified_countries, label, is_default, health, health_detail, health_checked_at`
+
+func scanAdAccount(r pgx.CollectableRow) (AdAccount, error) {
+	var a AdAccount
+	err := r.Scan(&a.ID, &a.TenantID, &a.Platform, &a.ExternalID, &a.Config, &a.CredentialsEnc, &a.CertifiedCountries,
+		&a.Label, &a.IsDefault, &a.Health, &a.HealthDetail, &a.HealthCheckedAt)
+	return a, err
 }
 
 func (s *Store) AdAccounts(ctx context.Context, tenantID string) ([]AdAccount, error) {
-	rows, err := s.db.Query(ctx, `SELECT id, tenant_id, platform, external_id, config, credentials_enc, certified_countries FROM ad_accounts WHERE tenant_id=$1`, tenantID)
+	rows, err := s.db.Query(ctx, `SELECT `+adAccountCols+` FROM ad_accounts WHERE tenant_id=$1 ORDER BY platform, is_default DESC, created_at`, tenantID)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (AdAccount, error) {
-		var a AdAccount
-		err := r.Scan(&a.ID, &a.TenantID, &a.Platform, &a.ExternalID, &a.Config, &a.CredentialsEnc, &a.CertifiedCountries)
-		return a, err
+	accts, err := pgx.CollectRows(rows, scanAdAccount)
+	if err != nil || len(accts) == 0 {
+		return accts, err
+	}
+	// Aislamiento: ¿la misma cuenta externa está conectada a otro cliente?
+	shared := map[string]int{}
+	srows, err := s.db.Query(ctx, `SELECT platform || ':' || external_id, count(DISTINCT tenant_id) - 1 FROM ad_accounts
+		WHERE (platform, external_id) IN (SELECT platform, external_id FROM ad_accounts WHERE tenant_id=$1) GROUP BY 1`, tenantID)
+	if err == nil {
+		for srows.Next() {
+			var k string
+			var n int
+			if srows.Scan(&k, &n) == nil {
+				shared[k] = n
+			}
+		}
+		srows.Close()
+	}
+	for i := range accts {
+		accts[i].SharedWith = shared[accts[i].Platform+":"+accts[i].ExternalID]
+	}
+	return accts, nil
+}
+
+func (s *Store) AllAdAccounts(ctx context.Context) ([]AdAccount, error) {
+	rows, err := s.db.Query(ctx, `SELECT `+adAccountCols+` FROM ad_accounts ORDER BY health_checked_at NULLS FIRST`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, scanAdAccount)
+}
+
+func (s *Store) SetDefaultAdAccount(ctx context.Context, tenantID, id string) error {
+	tag, err := s.db.Exec(ctx, `UPDATE ad_accounts SET is_default = (id=$2)
+		WHERE tenant_id=$1 AND platform = (SELECT platform FROM ad_accounts WHERE id=$2 AND tenant_id=$1)`, tenantID, id)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+// SetAccountHealth guarda el estado y devuelve el anterior.
+func (s *Store) SetAccountHealth(ctx context.Context, id, health, detail string) (string, error) {
+	var prev string
+	err := s.db.QueryRow(ctx, `UPDATE ad_accounts a SET health=$2, health_detail=$3, health_checked_at=now()
+		FROM (SELECT health FROM ad_accounts WHERE id=$1) old WHERE a.id=$1 RETURNING old.health`, id, health, detail).Scan(&prev)
+	return prev, err
+}
+
+// AccountAlerts: cuentas con problemas, para el resumen.
+type AccountAlert struct {
+	TenantID   string `json:"tenant_id"`
+	TenantName string `json:"tenant_name"`
+	AccountID  string `json:"account_id"`
+	Platform   string `json:"platform"`
+	Label      string `json:"label"`
+	ExternalID string `json:"external_id"`
+	Health     string `json:"health"`
+	Detail     string `json:"detail"`
+}
+
+func (s *Store) AccountAlerts(ctx context.Context) ([]AccountAlert, error) {
+	rows, err := s.db.Query(ctx, `SELECT t.id, t.name, a.id, a.platform, a.label, a.external_id, a.health, a.health_detail
+		FROM ad_accounts a JOIN tenants t ON t.id=a.tenant_id WHERE a.health IN ('disabled','payment','review','closed','error')
+		ORDER BY t.name`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (AccountAlert, error) {
+		var x AccountAlert
+		err := r.Scan(&x.TenantID, &x.TenantName, &x.AccountID, &x.Platform, &x.Label, &x.ExternalID, &x.Health, &x.Detail)
+		return x, err
 	})
 }
 
 // ---------- campañas ----------
 
 const campaignCols = `id, tenant_id, name, brief, countries, platforms, language, landing_url, daily_budget_cents, currency,
-	variants, age_min, auto_publish, activate_on_publish, status, error, created_at, updated_at, goal, creative_mode, own_assets`
+	variants, age_min, auto_publish, activate_on_publish, status, error, created_at, updated_at, goal, creative_mode, own_assets, ad_account_ids`
 
 func scanCampaign(r pgx.Row) (*Campaign, error) {
 	c := &Campaign{}
 	err := r.Scan(&c.ID, &c.TenantID, &c.Name, &c.Brief, &c.Countries, &c.Platforms, &c.Language, &c.LandingURL,
-		&c.DailyBudgetCents, &c.Currency, &c.Variants, &c.AgeMin, &c.AutoPublish, &c.ActivateOnPublish, &c.Status, &c.Error, &c.CreatedAt, &c.UpdatedAt, &c.Goal, &c.CreativeMode, &c.OwnAssets)
+		&c.DailyBudgetCents, &c.Currency, &c.Variants, &c.AgeMin, &c.AutoPublish, &c.ActivateOnPublish, &c.Status, &c.Error, &c.CreatedAt, &c.UpdatedAt, &c.Goal, &c.CreativeMode, &c.OwnAssets, &c.AdAccountIDs)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -234,11 +334,11 @@ func scanCampaign(r pgx.Row) (*Campaign, error) {
 func (s *Store) CreateCampaign(ctx context.Context, c *Campaign) error {
 	return s.db.QueryRow(ctx, `
 		INSERT INTO campaigns(tenant_id, name, brief, countries, platforms, language, landing_url, daily_budget_cents, currency,
-			variants, age_min, auto_publish, activate_on_publish, goal, creative_mode, own_assets)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+			variants, age_min, auto_publish, activate_on_publish, goal, creative_mode, own_assets, ad_account_ids)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
 		RETURNING id, status, created_at, updated_at`,
 		c.TenantID, c.Name, c.Brief, c.Countries, c.Platforms, c.Language, c.LandingURL, c.DailyBudgetCents, c.Currency,
-		c.Variants, c.AgeMin, c.AutoPublish, c.ActivateOnPublish, goalOr(c.Goal), modeOr(c.CreativeMode), nonNil(c.OwnAssets)).Scan(&c.ID, &c.Status, &c.CreatedAt, &c.UpdatedAt)
+		c.Variants, c.AgeMin, c.AutoPublish, c.ActivateOnPublish, goalOr(c.Goal), modeOr(c.CreativeMode), nonNil(c.OwnAssets), nonNilMap(c.AdAccountIDs)).Scan(&c.ID, &c.Status, &c.CreatedAt, &c.UpdatedAt)
 }
 
 func (s *Store) GetCampaign(ctx context.Context, id string) (*Campaign, error) {
@@ -328,18 +428,18 @@ func (s *Store) Creatives(ctx context.Context, campaignID string) ([]Creative, e
 }
 
 func (s *Store) AddPublication(ctx context.Context, p *Publication) error {
-	return s.db.QueryRow(ctx, `INSERT INTO publications(campaign_id, creative_id, platform, external_ids, status) VALUES ($1,$2,$3,$4,$5) RETURNING id, updated_at`,
-		p.CampaignID, p.CreativeID, p.Platform, p.ExternalIDs, p.Status).Scan(&p.ID, &p.UpdatedAt)
+	return s.db.QueryRow(ctx, `INSERT INTO publications(campaign_id, creative_id, platform, external_ids, status, ad_account_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id, updated_at`,
+		p.CampaignID, p.CreativeID, p.Platform, p.ExternalIDs, p.Status, p.AdAccountID).Scan(&p.ID, &p.UpdatedAt)
 }
 
 func (s *Store) Publications(ctx context.Context, campaignID string) ([]Publication, error) {
-	rows, err := s.db.Query(ctx, `SELECT id, campaign_id, creative_id, platform, external_ids, status, metrics, updated_at FROM publications WHERE campaign_id=$1 ORDER BY platform, creative_id`, campaignID)
+	rows, err := s.db.Query(ctx, `SELECT id, campaign_id, creative_id, platform, external_ids, status, metrics, updated_at, ad_account_id FROM publications WHERE campaign_id=$1 ORDER BY platform, creative_id`, campaignID)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Publication, error) {
 		var p Publication
-		err := r.Scan(&p.ID, &p.CampaignID, &p.CreativeID, &p.Platform, &p.ExternalIDs, &p.Status, &p.Metrics, &p.UpdatedAt)
+		err := r.Scan(&p.ID, &p.CampaignID, &p.CreativeID, &p.Platform, &p.ExternalIDs, &p.Status, &p.Metrics, &p.UpdatedAt, &p.AdAccountID)
 		return p, err
 	})
 }
@@ -443,10 +543,15 @@ func (s *Store) DeleteLicense(ctx context.Context, tenantID, id string) error {
 	return err
 }
 
-func (s *Store) DeleteAdAccount(ctx context.Context, tenantID, platform string) error {
-	tag, err := s.db.Exec(ctx, `DELETE FROM ad_accounts WHERE tenant_id=$1 AND platform=$2`, tenantID, platform)
-	if err == nil && tag.RowsAffected() == 0 {
+func (s *Store) DeleteAdAccount(ctx context.Context, tenantID, id string) error {
+	var platform string
+	var wasDefault bool
+	err := s.db.QueryRow(ctx, `DELETE FROM ad_accounts WHERE tenant_id=$1 AND id=$2 RETURNING platform, is_default`, tenantID, id).Scan(&platform, &wasDefault)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
+	}
+	if err == nil && wasDefault { // la siguiente pasa a ser la principal
+		s.db.Exec(ctx, `UPDATE ad_accounts SET is_default=true WHERE id = (SELECT id FROM ad_accounts WHERE tenant_id=$1 AND platform=$2 ORDER BY created_at LIMIT 1)`, tenantID, platform)
 	}
 	return err
 }
@@ -475,7 +580,7 @@ func (s *Store) ListAllCampaigns(ctx context.Context, tenantID string) ([]Campai
 		var tn string
 		if err := rows.Scan(&c.ID, &c.TenantID, &c.Name, &c.Brief, &c.Countries, &c.Platforms, &c.Language, &c.LandingURL,
 			&c.DailyBudgetCents, &c.Currency, &c.Variants, &c.AgeMin, &c.AutoPublish, &c.ActivateOnPublish, &c.Status, &c.Error,
-			&c.CreatedAt, &c.UpdatedAt, &c.Goal, &c.CreativeMode, &c.OwnAssets, &tn); err != nil {
+			&c.CreatedAt, &c.UpdatedAt, &c.Goal, &c.CreativeMode, &c.OwnAssets, &c.AdAccountIDs, &tn); err != nil {
 			return nil, err
 		}
 		out = append(out, CampaignRow{c, tn})
@@ -842,4 +947,11 @@ func (s *Store) SetCreativeExcluded(ctx context.Context, campaignID, creativeID 
 		return ErrNotFound
 	}
 	return err
+}
+
+func nonNilMap(m map[string]string) map[string]string {
+	if m == nil {
+		return map[string]string{}
+	}
+	return m
 }

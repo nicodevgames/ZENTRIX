@@ -356,6 +356,9 @@ async function viewDashboard() {
   const total = Object.values(o.by_status).reduce((a, b) => a + b, 0);
 
   setContent(html`
+    ${(ov.account_alerts || []).length ? html`<div class="banner bad" style="margin-bottom:18px">${ic("alert")}<div class="grow"><b>${ov.account_alerts.length === 1 ? "Una cuenta publicitaria tiene problemas" : `${ov.account_alerts.length} cuentas publicitarias tienen problemas`}</b>
+      ${ov.account_alerts.slice(0, 5).map((x) => html`<div class="small" style="margin-top:4px"><a href="#/clientes/${x.tenant_id}/cuentas" style="text-decoration:underline">${x.tenant_name}</a> · ${x.platform === "meta" ? "Meta" : "Google Ads"} ${x.label || x.external_id}: <b style="display:inline">${(HEALTH[x.health] || HEALTH.unknown)[0]}</b>${x.detail ? " — " + x.detail : ""}</div>`)}
+      <div class="small muted" style="margin-top:6px">Las campañas no se publican en cuentas deshabilitadas. Resuelve el problema con la plataforma (o solicita revisión) antes de volver a usarlas.</div></div></div>` : ""}
     ${ov.ads_mode === "sandbox" ? html`<div class="banner info" style="margin-bottom:18px">${ic("info")}<div class="grow"><b>Modo prueba activo</b>Los anuncios no se envían a Meta ni a Google. Cámbialo a modo real en Ajustes cuando quieras publicar.</div><a class="btn sm" href="#/ajustes">Cambiar</a></div>` : ""}
     ${!ov.claude_configured ? html`<div class="banner warn" style="margin-bottom:18px">${ic("alert")}<div class="grow"><b>La IA no está conectada</b>Mientras tanto, los guiones se generan con plantillas básicas. Conecta Claude para obtener creativos de verdad.</div><a class="btn sm" href="#/ajustes">Conectar</a></div>` : ""}
     ${done < steps.length ? html`
@@ -469,7 +472,7 @@ const EVENTS = {
   revising_variant: ["Corrección automática", "wand", "", (d) => `Variante ${d.variant + 1}: ${(d.violations || []).map((v) => v.message).join("; ")}`],
   age_min_raised: ["Edad mínima ajustada", "shield", "", (d) => `${d.from}+ → ${d.to}+ por la jurisdicción más estricta`],
   videos_rendered: ["Videos listos", "film", "gold", (d) => `${d.variants} variantes × 3 formatos`],
-  published: ["Publicada", "send", "ok", (d) => `${d.platform === "meta" ? "Meta" : "Google"} · ${d.ads} anuncios${(d.warnings || []).length ? " · " + d.warnings.join("; ") : ""}`],
+  published: ["Publicada", "send", "ok", (d) => `${d.platform === "meta" ? "Meta" : "Google"}${d.account ? " · cuenta " + d.account : ""} · ${d.ads} anuncios${(d.warnings || []).length ? " · " + d.warnings.join("; ") : ""}`],
   rejected: ["Bloqueada por la revisión", "alert", "bad", (d) => (d.violations || []).filter((v) => v.severity === "block").map((v) => v.message).join("; ")],
   failed: ["Error", "alert", "bad", (d) => d.error],
   approved_by_human: ["Aprobada manualmente", "check", "ok"],
@@ -759,80 +762,97 @@ function chips(name, values = [], suggestions = COUNTRIES) {
 }
 const chip = (v) => html`<span class="chip" data-v="${v}">${v}<button type="button" data-act="chip-rm" aria-label="Quitar">${ic("x")}</button></span>`;
 
+const HEALTH = {
+  active: ["Activa", "ok"], disabled: ["Deshabilitada", "bad"], payment: ["Pago pendiente", "warn"], review: ["En revisión", "warn"],
+  closed: ["Cerrada", "bad"], error: ["Sin acceso", "bad"], unknown: ["Sin verificar", ""],
+};
+const healthPill = (h) => { const [l, c] = HEALTH[h] || HEALTH.unknown; return html`<span class="pill ${c}"><span class="dot"></span>${l}</span>`; };
+const acctName = (a) => a.label || (a.config && a.config.account_name) || a.external_id;
+
 function clientAccounts(d) {
   const t = d.tenant;
-  const acc = Object.fromEntries(d.ad_accounts.map((a) => [a.platform, a]));
-  const m = acc.meta, g = acc.google;
-  const mc = (m && m.config) || {}, gc = (g && g.config) || {};
   const b2b = t.kind === "b2b";
-  const saved = "•••••• guardado (déjalo vacío para conservarlo)";
-  const cert = (a) => b2b ? "" : html`<div class="field"><label>Países donde la cuenta está autorizada para anuncios de juego</label>${chips("certified_countries", (a && a.certified_countries) || [])}<span class="hint">Donde ${a === g ? "Google te dio la certificación de juegos de azar" : "Meta te dio la autorización escrita para juego"}.</span></div>`;
-  const status = (a) => a ? html`<span class="pill ok">${ic("check")} Conectada</span>` : html`<span class="pill">No conectada</span>`;
   const integ = d.integ || {};
   const ready = { meta: !!integ.meta?.ready, google: !!integ.google?.ready };
-  const quick = (p, a) => {
-    const isMeta = p === "meta";
-    const c = (a && a.config) || {};
-    return html`<div class="card connect"><div class="card-body stack">
-      <div class="row" style="justify-content:space-between"><div class="platform"><div class="logo ${p}">${isMeta ? ic("meta") : googleG}</div><div><h3 style="margin:0">${isMeta ? "Meta Ads" : "Google Ads"}</h3><div class="muted small">${isMeta ? "Facebook e Instagram" : "YouTube, Discover y Gmail"}</div></div></div>${status(a)}</div>
-      ${a ? html`<div class="conn-info">${ic("check")}<div><b>${c.account_name || a.external_id}</b><div class="small muted">${a.external_id}${c.page_name ? html` · Página: ${c.page_name}` : ""}${!b2b && a.certified_countries.length ? html` · Autorizada en ${a.certified_countries.join(", ")}` : ""}</div></div></div>
-        ${isMeta ? html`<div class="row" style="justify-content:space-between;padding:10px 14px;border-radius:12px;border:1px dashed var(--line-2)"><div><b style="font-size:13px">Píxel de conversiones</b><div class="small muted">${c.pixel_id ? `ID ${c.pixel_id}${c.pixel_name ? " · " + c.pixel_name : ""}` : "Sin píxel: las campañas solo pueden optimizar por visitas"}</div></div><button type="button" class="btn sm" data-act="pick-pixel" data-id="${t.id}">${c.pixel_id ? "Cambiar" : "Elegir píxel"}</button></div>` : ""}`
-        : html`<p class="muted" style="margin:0">${isMeta ? "Inicia sesión con Facebook, elige la cuenta publicitaria y la página. Nada más." : "Inicia sesión con Google y elige tu cuenta de Google Ads. Nada más."}</p>`}
-      <div class="row">
-        <button class="btn ${a ? "" : "primary"} big" data-act="oauth" data-platform="${p}" data-id="${t.id}" ${ready[p] ? "" : "disabled"} data-busy=" Abriendo…">${isMeta ? ic("meta") : googleG} ${a ? "Reconectar" : isMeta ? "Conectar con Facebook" : "Conectar con Google"}</button>
-        ${a ? html`<button type="button" class="btn ghost danger" data-act="rm-account" data-platform="${p}" data-id="${t.id}">${ic("trash")} Desconectar</button>` : ""}
+  const row = (a) => {
+    const c = a.config || {};
+    const isMeta = a.platform === "meta";
+    return html`<div class="acct ${["disabled", "closed", "error"].includes(a.health) ? "acct-bad" : ""}">
+      <div class="acct-main">
+        <div class="row" style="gap:8px">
+          <b>${acctName(a)}</b>${a.is_default ? html`<span class="pill gold">${ic("check")} Principal</span>` : ""}${healthPill(a.health)}
+        </div>
+        <div class="small muted">${a.external_id}${c.page_name ? ` · Página: ${c.page_name}` : c.page_id ? ` · Página ${c.page_id}` : ""}${!b2b && a.certified_countries.length ? ` · Autorizada en ${a.certified_countries.join(", ")}` : ""}${a.health_checked_at ? ` · verificada ${ago(a.health_checked_at)}` : ""}</div>
+        ${a.health_detail && a.health !== "active" ? html`<div class="small" style="color:${a.health === "payment" || a.health === "review" ? "var(--warn)" : "var(--bad)"};margin-top:2px">${a.health_detail}</div>` : ""}
+        ${a.shared_with ? html`<div class="small" style="color:var(--warn);margin-top:2px">${ic("alert")} Esta cuenta también está conectada a ${a.shared_with} cliente(s) más. Si Meta o Google la sancionan, afecta a todos ellos.</div>` : ""}
+        ${isMeta ? html`<div class="small muted" style="margin-top:4px">${ic("trend")} Píxel: ${c.pixel_id ? `${c.pixel_name || ""} (${c.pixel_id})` : "sin píxel (solo optimiza por visitas)"}</div>` : ""}
       </div>
-      ${ready[p] ? "" : html`<div class="small muted">${ic("info")} Este botón se activa cuando configuras la app de ${isMeta ? "Meta" : "Google"} una sola vez en <a href="#/ajustes" style="text-decoration:underline">Ajustes → Integraciones</a>. Mientras tanto usa la conexión manual de abajo.</div>`}
-    </div></div>`;
+      <div class="acct-actions">
+        ${a.is_default ? "" : html`<button class="btn sm" data-act="default-account" data-id="${t.id}" data-aid="${a.id}">Hacer principal</button>`}
+        <button class="btn sm" data-act="check-account" data-id="${t.id}" data-aid="${a.id}" data-busy=" Verificando…">${ic("refresh")} Verificar</button>
+        ${isMeta ? html`<button class="btn sm" data-act="pick-pixel" data-id="${t.id}" data-aid="${a.id}">${c.pixel_id ? "Cambiar píxel" : "Elegir píxel"}</button>` : ""}
+        <button class="btn sm ghost" data-act="edit-account" data-aid="${a.id}">Editar</button>
+        <button class="btn sm ghost danger icon" data-act="rm-account" data-id="${t.id}" data-aid="${a.id}" data-name="${acctName(a)}" title="Desconectar">${ic("trash")}</button>
+      </div>
+    </div>`;
+  };
+  const block = (p) => {
+    const isMeta = p === "meta";
+    const list = d.ad_accounts.filter((a) => a.platform === p);
+    return html`<div class="card">
+      <div class="card-head">
+        <div class="platform"><div class="logo ${p}">${isMeta ? ic("meta") : googleG}</div><div><h3>${isMeta ? "Meta Ads" : "Google Ads"}</h3><p>${list.length ? `${list.length} cuenta${list.length > 1 ? "s" : ""} conectada${list.length > 1 ? "s" : ""}` : isMeta ? "Facebook e Instagram" : "YouTube, Discover y Gmail"}</p></div></div>
+        <div class="spacer"></div>
+        <div class="row">
+          ${ready[p] ? html`<button class="btn sm primary" data-act="oauth" data-platform="${p}" data-id="${t.id}" data-busy=" Abriendo…">${isMeta ? ic("meta") : googleG} ${isMeta ? "Conectar con Facebook" : "Conectar con Google"}</button>` : ""}
+          <button class="btn sm ${ready[p] ? "" : "primary"}" data-act="add-account" data-platform="${p}">${ic("plus")} Agregar cuenta</button>
+        </div>
+      </div>
+      ${list.length ? html`<div>${list.map(row)}</div>` : html`<div class="card-body"><p class="muted" style="margin:0">Aún no hay cuentas de ${isMeta ? "Meta" : "Google Ads"}. ${ready[p] ? "Conéctala con un clic o agrégala manualmente." : "Agrégala con sus IDs y token."}</p></div>`}
+    </div>`;
   };
   return html`
-  ${b2b ? html`<div class="banner info" style="margin-bottom:18px">${ic("info")}<div class="grow"><b>Cliente B2B</b>Sus anuncios van dirigidos a empresas del sector, así que no necesitan certificación de juegos de azar.</div></div>` : ""}
-  <div class="grid g2" style="margin-bottom:18px">${quick("meta", m)}${quick("google", g)}</div>
-  <details class="manual" ${ready.meta && ready.google ? "" : "open"}>
-  <summary>${ic("key")} Conexión manual <span class="muted">(avanzado: pegar IDs y tokens)</span></summary>
-  <div class="grid g2" style="margin-top:14px">
-    <form class="card" data-form="account" data-platform="meta" data-id="${t.id}">
-      <div class="card-head"><div class="platform"><div class="logo meta">${ic("meta")}</div><div><h3>Meta Ads</h3><p>Facebook e Instagram</p></div></div><div class="spacer"></div>${status(m)}</div>
-      <div class="card-body stack">
-        <div class="grid g2">
-          <div class="field"><label>ID de la cuenta publicitaria</label><input class="input" name="external_id" value="${m ? m.external_id : ""}" placeholder="act_1234567890" required></div>
-          <div class="field"><label>ID de la página de Facebook</label><input class="input" name="page_id" value="${mc.page_id || ""}" placeholder="1234567890" required></div>
-        </div>
-        <div class="field"><label>Token de acceso</label><input class="input" name="access_token" type="password" autocomplete="off" placeholder="${m ? saved : "Token de un usuario del sistema"}" ${m ? "" : "required"}><span class="hint">Business Manager → Usuarios del sistema → Generar token (permisos ads_management y pages_read_engagement).</span></div>
-        <div class="field"><label>ID de Instagram <span class="muted">(opcional)</span></label><input class="input" name="instagram_user_id" value="${mc.instagram_user_id || ""}"></div>
-        ${cert(m)}
-      </div>
-      <div class="d-foot" style="border-radius:0 0 var(--r) var(--r)">
-        ${m ? html`<button type="button" class="btn ghost danger" data-act="rm-account" data-platform="meta" data-id="${t.id}">${ic("trash")} Desconectar</button><div style="flex:1"></div>` : ""}
-        <button class="btn primary" type="submit" data-busy=" Guardando…">${ic("link")} ${m ? "Guardar" : "Conectar Meta"}</button>
-      </div>
-    </form>
+  ${b2b ? html`<div class="banner info" style="margin-bottom:14px">${ic("info")}<div class="grow"><b>Cliente B2B</b>Sus anuncios van dirigidos a empresas del sector, así que no necesitan certificación de juegos de azar.</div></div>` : ""}
+  <div class="banner ok" style="margin-bottom:18px">${ic("shield")}<div class="grow"><b>Protege tus cuentas: aíslalas</b>Cada empresa debe tener su <strong>propio</strong> portafolio comercial, página, tarjeta y token. Así, si Meta o Google sancionan una cuenta, no arrastra a las demás. Puedes conectar varias cuentas por cliente (por país o marca) y elegir cuál usa cada campaña. ZENTRIX <strong>nunca</strong> mueve solo los anuncios a otra cuenta tras una sanción: eso se considera evasión y pone en riesgo todo el portafolio.</div></div>
+  <div class="stack" style="gap:18px">${block("meta")}${block("google")}</div>
+  <p class="muted small" style="margin-top:14px">${ic("shield")} Las credenciales se guardan cifradas (AES-256) y nunca se muestran de nuevo. El estado de cada cuenta se revisa automáticamente cada 30 minutos.</p>`;
+}
 
-    <form class="card" data-form="account" data-platform="google" data-id="${t.id}">
-      <div class="card-head"><div class="platform"><div class="logo google">${googleG}</div><div><h3>Google Ads</h3><p>YouTube y Discover (Demand Gen)</p></div></div><div class="spacer"></div>${status(g)}</div>
-      <div class="card-body stack">
+function openAccountForm(platform, acct) {
+  const t = S.client.tenant;
+  const isMeta = platform === "meta";
+  const b2b = t.kind === "b2b";
+  const c = (acct && acct.config) || {};
+  const saved = "•••••• guardado (déjalo vacío para conservarlo)";
+  const req = acct ? "" : "required";
+  openOverlay(html`<form class="drawer" data-form="account" data-platform="${platform}" data-id="${t.id}" data-aid="${acct ? acct.id : ""}">
+    <div class="d-head"><div class="platform"><div class="logo ${platform}">${isMeta ? ic("meta") : googleG}</div><div><h2>${acct ? "Editar cuenta" : "Agregar cuenta"} de ${isMeta ? "Meta" : "Google Ads"}</h2><p>${t.name}</p></div></div><div class="spacer"></div><button type="button" class="btn ghost icon" data-act="close">${ic("x")}</button></div>
+    <div class="d-body">
+      <div class="field"><label>Nombre para reconocerla</label><input class="input" name="label" value="${acct ? acct.label : ""}" placeholder="Ej.: Colombia, Marca principal, Respaldo…"></div>
+      ${isMeta ? html`
         <div class="grid g2">
-          <div class="field"><label>ID de cliente (Customer ID)</label><input class="input" name="external_id" value="${g ? g.external_id : ""}" placeholder="123-456-7890" required></div>
-          <div class="field"><label>ID de MCC <span class="muted">(opcional)</span></label><input class="input" name="login_customer_id" placeholder="${g ? saved : "Si gestionas desde un MCC"}"></div>
+          <div class="field"><label>ID de la cuenta publicitaria</label><input class="input" name="external_id" value="${acct ? acct.external_id : ""}" placeholder="act_1234567890" required></div>
+          <div class="field"><label>ID de la página de Facebook</label><input class="input" name="page_id" value="${c.page_id || ""}" placeholder="1234567890" required></div>
+        </div>
+        <div class="field"><label>Token de acceso</label><input class="input" name="access_token" type="password" autocomplete="off" placeholder="${acct ? saved : "Token de un usuario del sistema"}" ${req}><span class="hint">Usa el token del portafolio de <strong>esta</strong> empresa, no uno compartido entre clientes.</span></div>
+        <div class="field"><label>ID de Instagram <span class="muted">(opcional)</span></label><input class="input" name="instagram_user_id" value="${c.instagram_user_id || ""}"></div>`
+      : html`
+        <div class="grid g2">
+          <div class="field"><label>ID de cliente (Customer ID)</label><input class="input" name="external_id" value="${acct ? acct.external_id : ""}" placeholder="123-456-7890" required></div>
+          <div class="field"><label>ID de MCC <span class="muted">(opcional)</span></label><input class="input" name="login_customer_id" placeholder="${acct ? saved : "Si gestionas desde un MCC"}"></div>
         </div>
         <div class="grid g2">
-          <div class="field"><label>Developer token</label><input class="input" name="developer_token" type="password" autocomplete="off" placeholder="${g ? saved : ""}" ${g ? "" : "required"}></div>
-          <div class="field"><label>Client ID (OAuth)</label><input class="input" name="client_id" autocomplete="off" placeholder="${g ? saved : "…apps.googleusercontent.com"}" ${g ? "" : "required"}></div>
-          <div class="field"><label>Client secret</label><input class="input" name="client_secret" type="password" autocomplete="off" placeholder="${g ? saved : ""}" ${g ? "" : "required"}></div>
-          <div class="field"><label>Refresh token</label><input class="input" name="refresh_token" type="password" autocomplete="off" placeholder="${g ? saved : "Con permisos adwords + youtube.upload"}" ${g ? "" : "required"}></div>
+          <div class="field"><label>Developer token</label><input class="input" name="developer_token" type="password" autocomplete="off" placeholder="${acct ? saved : ""}" ${req}></div>
+          <div class="field"><label>Client ID (OAuth)</label><input class="input" name="client_id" autocomplete="off" placeholder="${acct ? saved : "…apps.googleusercontent.com"}" ${req}></div>
+          <div class="field"><label>Client secret</label><input class="input" name="client_secret" type="password" autocomplete="off" placeholder="${acct ? saved : ""}" ${req}></div>
+          <div class="field"><label>Refresh token</label><input class="input" name="refresh_token" type="password" autocomplete="off" placeholder="${acct ? saved : "Con permisos adwords + youtube.upload"}" ${req}></div>
         </div>
-        <div class="field"><label>Nombre comercial</label><input class="input" name="business_name" maxlength="25" value="${gc.business_name || t.brand.name || t.name}" required></div>
-        ${t.brand.logo_path ? "" : html`<div class="banner warn">${ic("image")}<div class="grow">Google exige un logo cuadrado. <a href="#/clientes/${t.id}/marca" style="text-decoration:underline">Súbelo en Marca</a> antes de publicar.</div></div>`}
-        ${cert(g)}
-      </div>
-      <div class="d-foot" style="border-radius:0 0 var(--r) var(--r)">
-        ${g ? html`<button type="button" class="btn ghost danger" data-act="rm-account" data-platform="google" data-id="${t.id}">${ic("trash")} Desconectar</button><div style="flex:1"></div>` : ""}
-        <button class="btn primary" type="submit" data-busy=" Guardando…">${ic("link")} ${g ? "Guardar" : "Conectar Google"}</button>
-      </div>
-    </form>
-  </div>
-  </details>
-  <p class="muted small" style="margin-top:14px">${ic("shield")} Las credenciales se guardan cifradas (AES-256) y nunca se muestran de nuevo.</p>`;
+        <div class="field"><label>Nombre comercial</label><input class="input" name="business_name" maxlength="25" value="${c.business_name || t.brand.name || t.name}" required></div>
+        ${t.brand.logo_path ? "" : html`<div class="banner warn">${ic("image")}<div class="grow">Google exige un logo cuadrado. Súbelo en la pestaña Marca antes de publicar.</div></div>`}`}
+      ${b2b ? "" : html`<div class="field"><label>Países donde la cuenta está autorizada para anuncios de juego</label>${chips("certified_countries", (acct && acct.certified_countries) || [])}<span class="hint">${isMeta ? "Donde Meta te dio la autorización escrita para juego." : "Donde Google te dio la certificación de juegos de azar."}</span></div>`}
+    </div>
+    <div class="d-foot"><button type="button" class="btn" data-act="close">Cancelar</button><button class="btn primary" type="submit" data-busy=" Guardando…">${ic("link")} ${acct ? "Guardar" : "Conectar cuenta"}</button></div>
+  </form>`);
 }
 
 function clientLicenses(d) {
@@ -1184,6 +1204,7 @@ async function openNewCampaign(tenantId) {
         <div class="field"><label>Plataformas</label><div class="row" style="height:40px">${["meta", "google"].map((p) => html`<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" name="platforms" value="${p}" checked style="accent-color:var(--gold);width:16px;height:16px">${p === "meta" ? "Meta" : "Google"}</label>`)}</div></div>
         <div class="field" data-variants-field><label>Variantes: <b data-out="variants">3</b></label><input type="range" name="variants" min="1" max="6" value="3" data-range="variants"></div>
       </div>
+      <div data-acct-pick></div>
       <div class="field"><label>Antes de publicar</label>
         <div class="stack" style="gap:10px">
           <label class="choice on"><input type="radio" name="mode" value="review" checked><div class="ic">${ic("eye")}</div><div><b>Revisar antes de publicar</b><span>Te avisa cuando los videos estén listos y publicas con un clic.</span></div></label>
@@ -1195,6 +1216,22 @@ async function openNewCampaign(tenantId) {
     <div class="d-foot"><button type="button" class="btn" data-act="close">Cancelar</button><button class="btn primary" type="submit" data-busy=" Creando…">${ic("spark")} Crear campaña</button></div>
   </form>`);
   renderVideoSource($("form[data-form=new-campaign]"), sel);
+  renderAccountPick($("form[data-form=new-campaign]"), sel);
+}
+
+// Selector de cuenta por plataforma (solo si el cliente tiene más de una).
+async function renderAccountPick(form, tenantId) {
+  const box = form && $("[data-acct-pick]", form);
+  if (!box) return;
+  let d = { ad_accounts: [] };
+  try { d = await GET(`/v1/tenants/${tenantId}`); } catch {}
+  if (!box.isConnected) return;
+  const fields = ["meta", "google"].map((p) => {
+    const list = d.ad_accounts.filter((a) => a.platform === p);
+    if (list.length < 2) return "";
+    return html`<div class="field"><label>Cuenta de ${p === "meta" ? "Meta" : "Google Ads"}</label><select class="input" name="acct_${p}">${list.map((a) => html`<option value="${a.id}" ${a.is_default ? "selected" : ""} ${["disabled", "closed", "payment"].includes(a.health) ? "disabled" : ""}>${acctName(a)} · ${(HEALTH[a.health] || HEALTH.unknown)[0]}${a.is_default ? " · principal" : ""}</option>`)}</select></div>`;
+  }).filter(Boolean);
+  box.innerHTML = out(fields.length ? html`<div class="grid g2">${fields}</div>` : "");
 }
 
 // ───────────────────────── origen de los videos ─────────────────────────
@@ -1453,10 +1490,10 @@ const ACT = {
     try { document.execCommand("copy"); done(); } finally { ta.remove(); }
   },
   "pick-pixel": (el) => busy(el, async () => {
-    const r = await GET(`/v1/tenants/${el.dataset.id}/ad-accounts/meta/pixels`);
+    const r = await GET(`/v1/tenants/${el.dataset.id}/ad-accounts/${el.dataset.aid}/pixels`);
     const px = r.pixels || [];
     if (!px.length) return toast("Esta cuenta no tiene píxeles. Créalo en el Administrador de eventos de Meta e instálalo en tu web.", "bad");
-    openOverlay(html`<form class="modal" data-form="pixel" data-id="${el.dataset.id}">
+    openOverlay(html`<form class="modal" data-form="pixel" data-id="${el.dataset.id}" data-aid="${el.dataset.aid}">
       <div class="d-head"><div><h2>Elige el píxel</h2><p>Con él, Meta optimiza los anuncios para conseguir registros, leads o compras reales.</p></div></div>
       <div class="d-body"><div class="opt-list">${px.map((p, i) => html`<label class="opt ${i === 0 ? "on" : ""}"><input type="radio" name="pixel" value="${p.id}|${p.name}" ${i === 0 ? "checked" : ""}><span class="opt-dot"></span><div><b>${p.name || p.id}</b><div class="small muted">ID ${p.id}${p.last_fired_time ? " · última señal " + ago(p.last_fired_time) : " · sin señales todavía"}</div></div></label>`)}</div></div>
       <div class="d-foot"><button type="button" class="btn" data-act="close">Cancelar</button><button class="btn primary" type="submit">${ic("check")} Usar este píxel</button></div>
@@ -1480,10 +1517,18 @@ const ACT = {
     await api("DELETE", `/v1/tenants/${el.dataset.id}/licenses/${el.dataset.lid}`); toast("Licencia eliminada"); route();
   },
   "rm-account": async (el) => {
-    const p = el.dataset.platform === "meta" ? "Meta" : "Google";
-    if (!(await confirmBox(`¿Desconectar ${p}?`, "Se borran las credenciales guardadas. Los anuncios ya publicados no se tocan.", "Desconectar"))) return;
-    await api("DELETE", `/v1/tenants/${el.dataset.id}/ad-accounts/${el.dataset.platform}`); toast(`${p} desconectado`); route();
+    if (!(await confirmBox(`¿Desconectar «${el.dataset.name}»?`, "Se borran las credenciales guardadas de esta cuenta. Los anuncios ya publicados en ella no se tocan, pero ZENTRIX dejará de poder pausarlos u optimizarlos.", "Desconectar"))) return;
+    await api("DELETE", `/v1/tenants/${el.dataset.id}/ad-accounts/${el.dataset.aid}`); toast("Cuenta desconectada"); S.tenants = null; route();
   },
+  "add-account": (el) => openAccountForm(el.dataset.platform, null),
+  "edit-account": (el) => { const a = S.client.ad_accounts.find((x) => x.id === el.dataset.aid); if (a) openAccountForm(a.platform, a); },
+  "default-account": (el) => busy(el, async () => { await api("POST", `/v1/tenants/${el.dataset.id}/ad-accounts/${el.dataset.aid}/default`); toast("Cuenta principal actualizada"); route(); }),
+  "check-account": (el) => busy(el, async () => {
+    const r = await api("POST", `/v1/tenants/${el.dataset.id}/ad-accounts/${el.dataset.aid}/check`);
+    const [l] = HEALTH[r.health] || HEALTH.unknown;
+    toast(`Estado: ${l}${r.detail ? " · " + r.detail : ""}`, r.health === "active" ? "ok" : "bad");
+    const y = window.scrollY; await route(); window.scrollTo(0, y);
+  }),
   "rm-bg": async (el) => {
     const b = S.client.tenant.brand;
     const i = +el.dataset.i;
@@ -1542,10 +1587,12 @@ const FORMS = {
     const p = form.dataset.platform;
     const id = form.dataset.id;
     const certified = (f.get("certified_countries") || "").split(",").filter(Boolean);
+    const aid = form.dataset.aid;
+    const prev = aid ? S.client.ad_accounts.find((a) => a.id === aid) : null;
     let body;
     if (p === "meta") {
       const token = f.get("access_token").trim();
-      body = { external_id: f.get("external_id").trim(), config: { page_id: f.get("page_id").trim(), ...(f.get("instagram_user_id").trim() ? { instagram_user_id: f.get("instagram_user_id").trim() } : {}) }, certified_countries: certified };
+      body = { external_id: f.get("external_id").trim(), config: { ...((prev && prev.config) || {}), page_id: f.get("page_id").trim(), instagram_user_id: f.get("instagram_user_id").trim() || undefined }, certified_countries: certified };
       if (token) body.credentials = { access_token: token };
     } else {
       const t = S.client.tenant;
@@ -1554,7 +1601,7 @@ const FORMS = {
       if (filled && filled < 4) throw new Error("Completa las 4 credenciales de Google (o deja las 4 vacías para conservar las guardadas)");
       body = {
         external_id: f.get("external_id").trim(),
-        config: { business_name: f.get("business_name").trim(), ...(t.brand.logo_path ? { logo_path: "/data/assets/" + t.brand.logo_path } : {}) },
+        config: { ...((prev && prev.config) || {}), business_name: f.get("business_name").trim(), ...(t.brand.logo_path ? { logo_path: "/data/assets/" + t.brand.logo_path } : {}) },
         certified_countries: certified,
       };
       if (filled === 4) {
@@ -1563,8 +1610,11 @@ const FORMS = {
         if (mcc) body.credentials.login_customer_id = mcc;
       }
     }
+    body.id = aid || "";
+    body.label = (f.get("label") || "").trim();
     await api("PUT", `/v1/tenants/${id}/ad-accounts/${p}`, body);
-    toast(`${p === "meta" ? "Meta" : "Google"} conectado`);
+    closeOverlay();
+    toast(aid ? "Cuenta actualizada" : `Cuenta de ${p === "meta" ? "Meta" : "Google Ads"} conectada. Verificando su estado…`);
     S.tenants = null;
     route();
   },
@@ -1606,8 +1656,8 @@ const FORMS = {
   },
   async pixel(form) {
     const [id, name] = fd(form).get("pixel").split("|");
-    const acc = S.client.ad_accounts.find((a) => a.platform === "meta");
-    await api("PUT", `/v1/tenants/${form.dataset.id}/ad-accounts/meta`, { external_id: acc.external_id, config: { ...(acc.config || {}), pixel_id: id, pixel_name: name }, certified_countries: acc.certified_countries });
+    const acc = S.client.ad_accounts.find((a) => a.id === form.dataset.aid);
+    await api("PUT", `/v1/tenants/${form.dataset.id}/ad-accounts/meta`, { id: acc.id, label: acc.label, external_id: acc.external_id, config: { ...(acc.config || {}), pixel_id: id, pixel_name: name }, certified_countries: acc.certified_countries });
     closeOverlay();
     toast("Píxel conectado: ya puedes optimizar por resultados");
     route();
@@ -1638,6 +1688,7 @@ const FORMS = {
       language: f.get("language"), landing_url: f.get("landing_url").trim(), daily_budget: parseFloat(f.get("daily_budget")),
       currency: f.get("currency"), variants: +f.get("variants"), auto_publish: mode !== "review", activate_on_publish: mode === "auto",
       goal: f.get("goal"), creative_mode: f.get("video_mode") || "ai", own_assets: f.getAll("own_assets"),
+      ad_accounts: Object.fromEntries(["meta", "google"].map((p) => [p, f.get(`acct_${p}`) || ""]).filter(([, v]) => v)),
     });
     S.lastTenant = f.get("tenant_id");
     closeOverlay();
@@ -1702,7 +1753,7 @@ document.addEventListener("change", async (e) => {
     return;
   }
   if (t.matches("input[name=video_mode]")) syncVideoMode(t.form);
-  if (t.matches("form[data-form=new-campaign] select[name=tenant_id]")) renderVideoSource(t.form, t.value);
+  if (t.matches("form[data-form=new-campaign] select[name=tenant_id]")) { renderVideoSource(t.form, t.value); renderAccountPick(t.form, t.value); }
   if (t.matches("select[name=goal]")) {
     const h = t.closest(".field")?.querySelector("[data-goal-hint]");
     if (h) h.textContent = (GOALS[t.value] || GOALS.clicks)[1];
@@ -1733,8 +1784,9 @@ document.addEventListener("change", async (e) => {
       }
       await saveBrand(id);
       // Google Demand Gen usa el logo de la marca: mantenerlo sincronizado.
-      const g = kind === "logo" && S.client.ad_accounts.find((a) => a.platform === "google");
-      if (g) await api("PUT", `/v1/tenants/${id}/ad-accounts/google`, { external_id: g.external_id, config: { ...(g.config || {}), logo_path: "/data/assets/" + b.logo_path }, certified_countries: g.certified_countries });
+      if (kind === "logo") for (const g of S.client.ad_accounts.filter((a) => a.platform === "google")) {
+        await api("PUT", `/v1/tenants/${id}/ad-accounts/google`, { id: g.id, label: g.label, external_id: g.external_id, config: { ...(g.config || {}), logo_path: "/data/assets/" + b.logo_path }, certified_countries: g.certified_countries });
+      }
       toast("Archivo guardado");
       route();
     } catch (err) { toast(err.message, "bad"); }

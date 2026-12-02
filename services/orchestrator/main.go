@@ -96,9 +96,11 @@ func main() {
 	go auto.Run(ctx)
 
 	oauthKey := sha256.Sum256([]byte("zentrix-oauth-state:" + os.Getenv("MASTER_KEY")))
+	health := &HealthMonitor{store: store, svc: svc, sealer: sealer, interval: time.Duration(envInt("ACCOUNT_CHECK_MIN", 30)) * time.Minute}
+	go health.Run(ctx)
 	lib := NewLibrary(store, svc, sealer)
 	lib.Resume(ctx)
-	api := &API{store: store, svc: svc, sealer: sealer, ctl: ctl, library: lib, apiKey: apiKey, oauthKey: oauthKey[:], mediaDir: env("MEDIA_DIR", "/data")}
+	api := &API{store: store, svc: svc, sealer: sealer, ctl: ctl, library: lib, health: health, apiKey: apiKey, oauthKey: oauthKey[:], mediaDir: env("MEDIA_DIR", "/data")}
 	srv := &http.Server{Addr: env("ADDR", ":8080"), Handler: api.Routes(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

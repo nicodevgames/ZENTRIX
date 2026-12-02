@@ -349,3 +349,34 @@ def pixels(req: PixelsRequest):
         return {"pixels": [{"id": p["id"], "name": p.get("name", ""), "last_fired_time": p.get("last_fired_time", "")} for p in rows]}
     except FacebookRequestError as e:
         raise _fb_error(e)
+
+
+# account_status de la Marketing API → estado de ZENTRIX
+ACCOUNT_STATUS = {1: "active", 201: "active", 2: "disabled", 3: "payment", 8: "payment", 9: "payment",
+                  7: "review", 100: "closed", 101: "closed", 202: "closed"}
+DISABLE_REASON = {
+    0: "", 1: "incumplimiento de las políticas de publicidad", 2: "revisión de propiedad intelectual",
+    3: "riesgo en el método de pago", 4: "cuenta cerrada por inactividad o integridad", 5: "revisión de cumplimiento",
+    6: "revisión de integridad del negocio", 7: "cierre permanente", 8: "cuenta de revendedor sin uso", 9: "cuenta sin uso",
+}
+
+
+@app.post("/v1/account-status")
+def account_status(req: PixelsRequest):
+    """Estado de la cuenta publicitaria: activa, deshabilitada (y por qué), pago pendiente, etc."""
+    api = _api(req.credentials)
+    try:
+        acc = AdAccount(_act(req.account.external_id), api=api).api_get(fields=["name", "account_status", "disable_reason"])
+    except FacebookRequestError as e:
+        code = e.api_error_code()
+        if code in (190, 102):
+            return {"status": "error", "detail": "el token caducó o fue revocado: vuelve a conectar la cuenta", "name": ""}
+        if code in (10, 200, 270, 294):
+            return {"status": "error", "detail": "el token no tiene permiso sobre esta cuenta publicitaria", "name": ""}
+        return {"status": "error", "detail": f"Meta: {e.api_error_message()}", "name": ""}
+    st = int(acc.get("account_status", 0) or 0)
+    reason = DISABLE_REASON.get(int(acc.get("disable_reason", 0) or 0), "")
+    status = ACCOUNT_STATUS.get(st, "unknown")
+    detail = {"active": "", "disabled": reason or "deshabilitada por Meta", "payment": "hay un saldo sin pagar o un problema con el método de pago",
+              "review": "Meta está revisando la cuenta", "closed": "cuenta cerrada"}.get(status, f"estado {st}")
+    return {"status": status, "detail": detail, "name": acc.get("name", "")}

@@ -572,3 +572,9 @@ details.faq p { margin: 8px 0 0; color: var(--text-2); }
   .lib-thumb { width: 88px; }
   .clip-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 0 12px 12px; }
 }
+
+/* ---------- varias cuentas ---------- */
+.acct { display: flex; gap: 16px; align-items: flex-start; justify-content: space-between; padding: 16px 22px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+.acct-main { flex: 1; min-width: 260px; }
+.acct-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.acct-bad { background: color-mix(in srgb, var(--bad) 6%, transparent); }

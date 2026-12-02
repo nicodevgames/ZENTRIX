@@ -56,6 +56,20 @@ Al levantar la plataforma, el panel queda en `http://localhost:8080`. Se entra c
 - **Campañas**: crear una campaña en modo revisión, en pausa o automático; ver los videos en los tres formatos, aprobar, activar o pausar, y seguir métricas y actividad.
 - **Piloto automático**: por cliente. Cada N días crea una campaña nueva con ángulos no usados, la publica, la activa, optimiza las variantes y retira la anterior.
 
+### Varias cuentas publicitarias por cliente
+
+Cada cliente puede tener **varias cuentas de Meta y de Google Ads** (por país, por marca o de respaldo). Una de ellas es la **principal**, y cada campaña puede elegir otra explícitamente.
+
+El estado de cada cuenta se revisa cada 30 minutos (`ACCOUNT_CHECK_MIN`): activa, deshabilitada (con su motivo), pago pendiente, en revisión, cerrada o sin acceso. Las alertas aparecen en el resumen.
+
+Reglas de seguridad:
+- No se publica en cuentas deshabilitadas, cerradas o con pago pendiente.
+- ZENTRIX **nunca** pasa sola los anuncios a otra cuenta tras una sanción. Meta y Google lo consideran evasión y pueden cerrar todo el portafolio.
+- El piloto automático omite las plataformas sin una cuenta sana.
+- El panel avisa si la misma cuenta está conectada a más de un cliente, porque una sanción afectaría a todos.
+
+Lo que protege de verdad es el **aislamiento**: cada empresa con su propio portafolio comercial, página, tarjeta y token.
+
 ### Biblioteca de video
 
 En **Clientes → Biblioteca de video** se suben los videos propios del cliente (MP4, MOV, M4V, WEBM o MKV; hasta 4 GB cada uno). La plataforma:

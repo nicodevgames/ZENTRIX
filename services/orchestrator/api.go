@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
@@ -26,6 +27,7 @@ type API struct {
 	sealer   *Sealer
 	ctl      *AdsControl
 	library  *Library
+	health   *HealthMonitor
 	apiKey   string
 	oauthKey []byte
 	mediaDir string
@@ -62,7 +64,9 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("POST /v1/tenants/{id}/licenses", a.addLicense)
 	mux.HandleFunc("DELETE /v1/tenants/{id}/licenses/{lid}", a.deleteLicense)
 	mux.HandleFunc("PUT /v1/tenants/{id}/ad-accounts/{platform}", a.putAdAccount)
-	mux.HandleFunc("DELETE /v1/tenants/{id}/ad-accounts/{platform}", a.deleteAdAccount)
+	mux.HandleFunc("DELETE /v1/tenants/{id}/ad-accounts/{aid}", a.deleteAdAccount)
+	mux.HandleFunc("POST /v1/tenants/{id}/ad-accounts/{aid}/default", a.defaultAdAccount)
+	mux.HandleFunc("POST /v1/tenants/{id}/ad-accounts/{aid}/check", a.checkAdAccount)
 	mux.HandleFunc("PUT /v1/tenants/{id}/autopilot", a.putAutopilot)
 	mux.HandleFunc("POST /v1/tenants/{id}/assets", a.uploadAsset)
 	mux.HandleFunc("GET /v1/tenants/{id}/insights", a.tenantInsights)
@@ -71,7 +75,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("DELETE /v1/tenants/{id}/library/{aid}", a.deleteLibraryAsset)
 	mux.HandleFunc("PATCH /v1/tenants/{id}/clips/{cid}", a.patchClip)
 	mux.HandleFunc("POST /v1/campaigns/{id}/creatives/{crid}/exclude", a.excludeCreative)
-	mux.HandleFunc("GET /v1/tenants/{id}/ad-accounts/meta/pixels", a.metaPixels)
+	mux.HandleFunc("GET /v1/tenants/{id}/ad-accounts/{aid}/pixels", a.metaPixels)
 
 	mux.HandleFunc("POST /v1/campaigns", a.createCampaign)
 	mux.HandleFunc("GET /v1/campaigns", a.listCampaigns)
@@ -152,7 +156,11 @@ func (a *API) overview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _, err = a.store.GetSetting(r.Context(), SettingAnthropicKey)
-	writeJSON(w, 200, map[string]any{"overview": o, "claude_configured": err == nil, "ads_mode": a.store.AdsMode(r.Context())})
+	alerts, _ := a.store.AccountAlerts(r.Context())
+	if alerts == nil {
+		alerts = []AccountAlert{}
+	}
+	writeJSON(w, 200, map[string]any{"overview": o, "claude_configured": err == nil, "ads_mode": a.store.AdsMode(r.Context()), "account_alerts": alerts})
 }
 
 // ---------- ajustes ----------
@@ -389,6 +397,8 @@ func (a *API) putAdAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
+		ID                 string          `json:"id"` // vacío = cuenta nueva
+		Label              string          `json:"label"`
 		ExternalID         string          `json:"external_id"`
 		Config             json.RawMessage `json:"config"`
 		Credentials        json.RawMessage `json:"credentials"`
@@ -415,18 +425,18 @@ func (a *API) putAdAccount(w http.ResponseWriter, r *http.Request) {
 			storeErr(w, err)
 			return
 		}
-	} else {
-		// Editar sin volver a pegar las credenciales: se conservan las guardadas.
+	} else if in.ID != "" {
+		// Editar sin volver a pegar las credenciales: se conservan las de esa cuenta.
 		accts, _ := a.store.AdAccounts(ctx, tenantID)
 		for _, ac := range accts {
-			if ac.Platform == platform {
+			if ac.ID == in.ID {
 				sealed = ac.CredentialsEnc
 			}
 		}
-		if sealed == nil {
-			writeErr(w, 400, errors.New("faltan las credenciales de la cuenta"))
-			return
-		}
+	}
+	if sealed == nil {
+		writeErr(w, 400, errors.New("faltan las credenciales de la cuenta"))
+		return
 	}
 	countries := []string{}
 	for _, c := range in.CertifiedCountries {
@@ -434,20 +444,50 @@ func (a *API) putAdAccount(w http.ResponseWriter, r *http.Request) {
 			countries = append(countries, c)
 		}
 	}
-	acct := &AdAccount{TenantID: tenantID, Platform: platform, ExternalID: strings.TrimSpace(in.ExternalID), Config: in.Config, CredentialsEnc: sealed, CertifiedCountries: countries}
-	if err := a.store.UpsertAdAccount(ctx, acct); err != nil {
+	acct := &AdAccount{ID: in.ID, TenantID: tenantID, Platform: platform, ExternalID: strings.TrimSpace(in.ExternalID), Config: in.Config,
+		CredentialsEnc: sealed, CertifiedCountries: countries, Label: strings.TrimSpace(in.Label)}
+	if err := a.store.SaveAdAccount(ctx, acct); err != nil {
 		storeErr(w, err)
 		return
+	}
+	if hasCreds || in.ID == "" {
+		go a.health.Check(context.WithoutCancel(ctx), acct)
 	}
 	writeJSON(w, 200, acct)
 }
 
 func (a *API) deleteAdAccount(w http.ResponseWriter, r *http.Request) {
-	if err := a.store.DeleteAdAccount(r.Context(), r.PathValue("id"), r.PathValue("platform")); err != nil {
+	if err := a.store.DeleteAdAccount(r.Context(), r.PathValue("id"), r.PathValue("aid")); err != nil {
 		storeErr(w, err)
 		return
 	}
 	w.WriteHeader(204)
+}
+
+func (a *API) defaultAdAccount(w http.ResponseWriter, r *http.Request) {
+	if err := a.store.SetDefaultAdAccount(r.Context(), r.PathValue("id"), r.PathValue("aid")); err != nil {
+		storeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// checkAdAccount consulta ahora mismo el estado de la cuenta en Meta / Google.
+func (a *API) checkAdAccount(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	accts, err := a.store.AdAccounts(ctx, r.PathValue("id"))
+	if err != nil {
+		storeErr(w, err)
+		return
+	}
+	for i := range accts {
+		if accts[i].ID == r.PathValue("aid") {
+			h := a.health.Check(ctx, &accts[i])
+			writeJSON(w, 200, map[string]string{"health": h, "detail": accts[i].HealthDetail})
+			return
+		}
+	}
+	storeErr(w, ErrNotFound)
 }
 
 func (a *API) putAutopilot(w http.ResponseWriter, r *http.Request) {
@@ -524,22 +564,23 @@ func (a *API) uploadAsset(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) createCampaign(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		TenantID          string          `json:"tenant_id"`
-		Name              string          `json:"name"`
-		Brief             json.RawMessage `json:"brief"`
-		Countries         []string        `json:"countries"`
-		Platforms         []string        `json:"platforms"`
-		Language          string          `json:"language"`
-		LandingURL        string          `json:"landing_url"`
-		DailyBudget       float64         `json:"daily_budget"`
-		Currency          string          `json:"currency"`
-		Variants          int             `json:"variants"`
-		AgeMin            int             `json:"age_min"`
-		AutoPublish       bool            `json:"auto_publish"`
-		ActivateOnPublish bool            `json:"activate_on_publish"`
-		Goal              string          `json:"goal"`
-		CreativeMode      string          `json:"creative_mode"`
-		OwnAssets         []string        `json:"own_assets"`
+		TenantID          string            `json:"tenant_id"`
+		Name              string            `json:"name"`
+		Brief             json.RawMessage   `json:"brief"`
+		Countries         []string          `json:"countries"`
+		Platforms         []string          `json:"platforms"`
+		Language          string            `json:"language"`
+		LandingURL        string            `json:"landing_url"`
+		DailyBudget       float64           `json:"daily_budget"`
+		Currency          string            `json:"currency"`
+		Variants          int               `json:"variants"`
+		AgeMin            int               `json:"age_min"`
+		AutoPublish       bool              `json:"auto_publish"`
+		ActivateOnPublish bool              `json:"activate_on_publish"`
+		Goal              string            `json:"goal"`
+		CreativeMode      string            `json:"creative_mode"`
+		OwnAssets         []string          `json:"own_assets"`
+		AdAccounts        map[string]string `json:"ad_accounts"` // plataforma -> id de cuenta (opcional)
 	}
 	if !decode(w, r, &in) {
 		return
@@ -608,7 +649,26 @@ func (a *API) createCampaign(w http.ResponseWriter, r *http.Request) {
 		TenantID: in.TenantID, Name: strings.TrimSpace(in.Name), Brief: in.Brief, Countries: in.Countries, Platforms: in.Platforms,
 		Language: in.Language, LandingURL: in.LandingURL, DailyBudgetCents: int64(in.DailyBudget*100 + 0.5), Currency: strings.ToUpper(in.Currency),
 		Variants: in.Variants, AgeMin: in.AgeMin, AutoPublish: in.AutoPublish, ActivateOnPublish: in.ActivateOnPublish, Goal: goalOr(in.Goal),
-		CreativeMode: modeOr(in.CreativeMode), OwnAssets: nonNil(in.OwnAssets),
+		CreativeMode: modeOr(in.CreativeMode), OwnAssets: nonNil(in.OwnAssets), AdAccountIDs: map[string]string{},
+	}
+	if len(in.AdAccounts) > 0 {
+		accts, _ := a.store.AdAccounts(r.Context(), in.TenantID)
+		for platform, id := range in.AdAccounts {
+			if id == "" {
+				continue
+			}
+			ok := false
+			for _, ac := range accts {
+				if ac.ID == id && ac.Platform == platform {
+					ok = true
+				}
+			}
+			if !ok {
+				writeErr(w, 400, fmt.Errorf("la cuenta elegida para %s no pertenece a este cliente", platformName(platform)))
+				return
+			}
+			c.AdAccountIDs[platform] = id
+		}
 	}
 	if c.CreativeMode == "own" {
 		c.Variants = len(c.OwnAssets)
@@ -802,7 +862,7 @@ func (a *API) metaPixels(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	accts, _ := a.store.AdAccounts(ctx, r.PathValue("id"))
 	for _, ac := range accts {
-		if ac.Platform != "meta" {
+		if ac.Platform != "meta" || ac.ID != r.PathValue("aid") {
 			continue
 		}
 		creds, err := a.sealer.Open(ac.CredentialsEnc)

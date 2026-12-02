@@ -557,11 +557,12 @@ func (a *API) selectPending(w http.ResponseWriter, r *http.Request) {
 			countries = append(countries, c)
 		}
 	}
-	ac := &AdAccount{TenantID: p.Tenant, Platform: p.Platform, ExternalID: acct.ID, Config: cfgJSON, CredentialsEnc: sealed, CertifiedCountries: countries}
-	if err := a.store.UpsertAdAccount(ctx, ac); err != nil {
+	ac := &AdAccount{TenantID: p.Tenant, Platform: p.Platform, ExternalID: acct.ID, Config: cfgJSON, CredentialsEnc: sealed, CertifiedCountries: countries, Label: acct.Name}
+	if err := a.store.SaveAdAccount(ctx, ac); err != nil {
 		storeErr(w, err)
 		return
 	}
 	a.store.DeleteSetting(ctx, "oauth:"+id)
+	go a.health.Check(context.WithoutCancel(ctx), ac)
 	writeJSON(w, 200, ac)
 }

@@ -181,9 +181,23 @@ func (a *Autopilot) handle(ctx context.Context, tenantID, tenantName string, cfg
 		"brief": cfg.Brief,
 		"nota":  "Campaña del piloto automático: evoluciona lo que ya funciona y prueba 1 o 2 ángulos nuevos.",
 	})
+	// Solo plataformas cuya cuenta principal está sana: el piloto no publica en cuentas
+	// deshabilitadas ni salta solo a otra cuenta (evita castigos por evasión).
+	accts, _ := a.store.AdAccounts(ctx, tenantID)
+	var platforms []string
+	for _, pl := range cfg.Platforms {
+		if _, err := pickAccount(accts, pl, nil); err == nil {
+			platforms = append(platforms, pl)
+		} else {
+			slog.Warn("autopilot: plataforma omitida", "tenant", tenantName, "err", err)
+		}
+	}
+	if len(platforms) == 0 {
+		return fmt.Errorf("ninguna cuenta publicitaria sana para publicar; revisa Clientes → Cuentas")
+	}
 	camp := &Campaign{
 		TenantID: tenantID, Name: fmt.Sprintf("Autopiloto · %s", time.Now().Format("2006-01-02")), Brief: brief,
-		Countries: cfg.Countries, Platforms: cfg.Platforms, Language: cfg.Language, LandingURL: cfg.LandingURL,
+		Countries: cfg.Countries, Platforms: platforms, Language: cfg.Language, LandingURL: cfg.LandingURL,
 		DailyBudgetCents: int64(cfg.DailyBudget*100 + 0.5), Currency: cfg.Currency, Variants: cfg.Variants, AgeMin: 18,
 		AutoPublish: true, ActivateOnPublish: cfg.Activate, Goal: cfg.Goal, CreativeMode: cfg.VideoMode,
 	}
