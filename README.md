@@ -56,6 +56,19 @@ Al levantar la plataforma, el panel queda en `http://localhost:8080`. Se entra c
 - **Campañas**: crear una campaña en modo revisión, en pausa o automático; ver los videos en los tres formatos, aprobar, activar o pausar, y seguir métricas y actividad.
 - **Piloto automático**: por cliente. Cada N días crea una campaña nueva con ángulos no usados, la publica, la activa, optimiza las variantes y retira la anterior.
 
+### Biblioteca de video
+
+En **Clientes → Biblioteca de video** se suben los videos propios del cliente (MP4, MOV, M4V, WEBM o MKV; hasta 4 GB cada uno). La plataforma:
+- los corta en clips siguiendo los cambios de plano (`video-renderer`);
+- describe y etiqueta cada clip con la IA, mirando un fotograma de cada uno (`creative-ai`).
+
+Cada clip se puede activar o desactivar. Al crear una campaña se elige cómo se hacen los videos:
+- **La IA crea el video**: stock y texto animado.
+- **Combinado**: la IA elige un clip propio para cada escena y usa stock solo si ninguno encaja.
+- **Mis videos tal cual**: un anuncio por video. La IA solo escribe los textos. El video se adapta a 9:16, 1:1 y 16:9 sin recortar (con fondo desenfocado cuando la proporción no coincide) y conserva el audio original.
+
+Con "Revisar antes de publicar", cada variante se puede excluir antes de aprobar.
+
 ### Abrirlo desde el navegador con HTTPS
 
 Con los puertos 80 y 443 libres en el servidor, pon en `.env` `DOMAIN=<tu dominio>`. Sin dominio propio sirve `<ip-con-guiones>.sslip.io`, por ejemplo `162-243-162-154.sslip.io`. Después:

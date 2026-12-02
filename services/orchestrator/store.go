@@ -124,7 +124,9 @@ type Campaign struct {
 	AutoPublish       bool            `json:"auto_publish"`
 	ActivateOnPublish bool            `json:"activate_on_publish"`
 	Status            string          `json:"status"`
-	Goal              string          `json:"goal"` // clicks | leads | registrations | purchases
+	Goal              string          `json:"goal"`          // clicks | leads | registrations | purchases
+	CreativeMode      string          `json:"creative_mode"` // ai | mix | own
+	OwnAssets         []string        `json:"own_assets"`
 	Error             string          `json:"error"`
 	CreatedAt         time.Time       `json:"created_at"`
 	UpdatedAt         time.Time       `json:"updated_at"`
@@ -138,6 +140,7 @@ type Creative struct {
 	Compliance json.RawMessage `json:"compliance"`
 	Videos     json.RawMessage `json:"videos"`
 	Approved   bool            `json:"approved"`
+	Excluded   bool            `json:"excluded"`
 }
 
 type Publication struct {
@@ -216,12 +219,12 @@ func (s *Store) AdAccounts(ctx context.Context, tenantID string) ([]AdAccount, e
 // ---------- campañas ----------
 
 const campaignCols = `id, tenant_id, name, brief, countries, platforms, language, landing_url, daily_budget_cents, currency,
-	variants, age_min, auto_publish, activate_on_publish, status, error, created_at, updated_at, goal`
+	variants, age_min, auto_publish, activate_on_publish, status, error, created_at, updated_at, goal, creative_mode, own_assets`
 
 func scanCampaign(r pgx.Row) (*Campaign, error) {
 	c := &Campaign{}
 	err := r.Scan(&c.ID, &c.TenantID, &c.Name, &c.Brief, &c.Countries, &c.Platforms, &c.Language, &c.LandingURL,
-		&c.DailyBudgetCents, &c.Currency, &c.Variants, &c.AgeMin, &c.AutoPublish, &c.ActivateOnPublish, &c.Status, &c.Error, &c.CreatedAt, &c.UpdatedAt, &c.Goal)
+		&c.DailyBudgetCents, &c.Currency, &c.Variants, &c.AgeMin, &c.AutoPublish, &c.ActivateOnPublish, &c.Status, &c.Error, &c.CreatedAt, &c.UpdatedAt, &c.Goal, &c.CreativeMode, &c.OwnAssets)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -231,11 +234,11 @@ func scanCampaign(r pgx.Row) (*Campaign, error) {
 func (s *Store) CreateCampaign(ctx context.Context, c *Campaign) error {
 	return s.db.QueryRow(ctx, `
 		INSERT INTO campaigns(tenant_id, name, brief, countries, platforms, language, landing_url, daily_budget_cents, currency,
-			variants, age_min, auto_publish, activate_on_publish, goal)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+			variants, age_min, auto_publish, activate_on_publish, goal, creative_mode, own_assets)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
 		RETURNING id, status, created_at, updated_at`,
 		c.TenantID, c.Name, c.Brief, c.Countries, c.Platforms, c.Language, c.LandingURL, c.DailyBudgetCents, c.Currency,
-		c.Variants, c.AgeMin, c.AutoPublish, c.ActivateOnPublish, goalOr(c.Goal)).Scan(&c.ID, &c.Status, &c.CreatedAt, &c.UpdatedAt)
+		c.Variants, c.AgeMin, c.AutoPublish, c.ActivateOnPublish, goalOr(c.Goal), modeOr(c.CreativeMode), nonNil(c.OwnAssets)).Scan(&c.ID, &c.Status, &c.CreatedAt, &c.UpdatedAt)
 }
 
 func (s *Store) GetCampaign(ctx context.Context, id string) (*Campaign, error) {
@@ -313,13 +316,13 @@ func (s *Store) UpsertCreative(ctx context.Context, cr *Creative) error {
 }
 
 func (s *Store) Creatives(ctx context.Context, campaignID string) ([]Creative, error) {
-	rows, err := s.db.Query(ctx, `SELECT id, campaign_id, variant, script, compliance, videos, approved FROM creatives WHERE campaign_id=$1 ORDER BY variant`, campaignID)
+	rows, err := s.db.Query(ctx, `SELECT id, campaign_id, variant, script, compliance, videos, approved, excluded FROM creatives WHERE campaign_id=$1 ORDER BY variant`, campaignID)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Creative, error) {
 		var c Creative
-		err := r.Scan(&c.ID, &c.CampaignID, &c.Variant, &c.Script, &c.Compliance, &c.Videos, &c.Approved)
+		err := r.Scan(&c.ID, &c.CampaignID, &c.Variant, &c.Script, &c.Compliance, &c.Videos, &c.Approved, &c.Excluded)
 		return c, err
 	})
 }
@@ -472,7 +475,7 @@ func (s *Store) ListAllCampaigns(ctx context.Context, tenantID string) ([]Campai
 		var tn string
 		if err := rows.Scan(&c.ID, &c.TenantID, &c.Name, &c.Brief, &c.Countries, &c.Platforms, &c.Language, &c.LandingURL,
 			&c.DailyBudgetCents, &c.Currency, &c.Variants, &c.AgeMin, &c.AutoPublish, &c.ActivateOnPublish, &c.Status, &c.Error,
-			&c.CreatedAt, &c.UpdatedAt, &c.Goal, &tn); err != nil {
+			&c.CreatedAt, &c.UpdatedAt, &c.Goal, &c.CreativeMode, &c.OwnAssets, &tn); err != nil {
 			return nil, err
 		}
 		out = append(out, CampaignRow{c, tn})
@@ -656,4 +659,187 @@ func ClassifyAngles(stats []AngleStat, minImpr int64) {
 			a.Verdict = "loser"
 		}
 	}
+}
+
+// ---------- biblioteca de video ----------
+
+var validModes = map[string]bool{"ai": true, "mix": true, "own": true}
+
+func modeOr(m string) string {
+	if validModes[m] {
+		return m
+	}
+	return "ai"
+}
+
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+type LibraryAsset struct {
+	ID        string        `json:"id"`
+	TenantID  string        `json:"tenant_id"`
+	Filename  string        `json:"filename"`
+	Path      string        `json:"path"`
+	SizeBytes int64         `json:"size_bytes"`
+	DurationS float64       `json:"duration_s"`
+	Width     int           `json:"width"`
+	Height    int           `json:"height"`
+	Thumbnail string        `json:"thumbnail"`
+	Summary   string        `json:"summary"`
+	Status    string        `json:"status"`
+	Error     string        `json:"error"`
+	CreatedAt time.Time     `json:"created_at"`
+	Clips     []LibraryClip `json:"clips"`
+}
+
+type LibraryClip struct {
+	ID          string   `json:"id"`
+	AssetID     string   `json:"asset_id"`
+	Idx         int      `json:"idx"`
+	StartS      float64  `json:"start_s"`
+	DurationS   float64  `json:"duration_s"`
+	Thumbnail   string   `json:"thumbnail"`
+	Description string   `json:"description"`
+	Tags        []string `json:"tags"`
+	Enabled     bool     `json:"enabled"`
+	// Del video original (para el render):
+	Path   string `json:"-"`
+	Width  int    `json:"-"`
+	Height int    `json:"-"`
+}
+
+const assetCols = `id, tenant_id, filename, path, size_bytes, duration_s, width, height, thumbnail, summary, status, error, created_at`
+
+func scanAsset(r pgx.Row) (*LibraryAsset, error) {
+	a := &LibraryAsset{}
+	err := r.Scan(&a.ID, &a.TenantID, &a.Filename, &a.Path, &a.SizeBytes, &a.DurationS, &a.Width, &a.Height, &a.Thumbnail, &a.Summary, &a.Status, &a.Error, &a.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return a, err
+}
+
+func (s *Store) CreateAsset(ctx context.Context, a *LibraryAsset) error {
+	return s.db.QueryRow(ctx, `INSERT INTO library_assets(id, tenant_id, filename, path, size_bytes) VALUES ($1,$2,$3,$4,$5) RETURNING created_at, status`,
+		a.ID, a.TenantID, a.Filename, a.Path, a.SizeBytes).Scan(&a.CreatedAt, &a.Status)
+}
+
+func (s *Store) GetAsset(ctx context.Context, id string) (*LibraryAsset, error) {
+	return scanAsset(s.db.QueryRow(ctx, `SELECT `+assetCols+` FROM library_assets WHERE id=$1`, id))
+}
+
+func (s *Store) AssetsByStatus(ctx context.Context, status string) ([]*LibraryAsset, error) {
+	rows, err := s.db.Query(ctx, `SELECT `+assetCols+` FROM library_assets WHERE status=$1`, status)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*LibraryAsset
+	for rows.Next() {
+		a, err := scanAsset(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// FinishAsset guarda el resultado del análisis y sus clips en una transacción.
+func (s *Store) FinishAsset(ctx context.Context, a *LibraryAsset, clips []LibraryClip) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `DELETE FROM library_clips WHERE asset_id=$1`, a.ID); err != nil {
+		return err
+	}
+	for _, c := range clips {
+		if _, err := tx.Exec(ctx, `INSERT INTO library_clips(asset_id, tenant_id, idx, start_s, duration_s, thumbnail, description, tags) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+			a.ID, a.TenantID, c.Idx, c.StartS, c.DurationS, c.Thumbnail, c.Description, nonNil(c.Tags)); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE library_assets SET duration_s=$2, width=$3, height=$4, thumbnail=$5, summary=$6, status='ready', error='' WHERE id=$1`,
+		a.ID, a.DurationS, a.Width, a.Height, a.Thumbnail, a.Summary); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) FailAsset(ctx context.Context, id, msg string) {
+	s.db.Exec(ctx, `UPDATE library_assets SET status='failed', error=$2 WHERE id=$1`, id, msg)
+}
+
+func (s *Store) DeleteAsset(ctx context.Context, tenantID, id string) (*LibraryAsset, error) {
+	a, err := scanAsset(s.db.QueryRow(ctx, `DELETE FROM library_assets WHERE id=$1 AND tenant_id=$2 RETURNING `+assetCols, id, tenantID))
+	return a, err
+}
+
+// Library devuelve los videos del cliente con sus clips.
+func (s *Store) Library(ctx context.Context, tenantID string) ([]*LibraryAsset, error) {
+	rows, err := s.db.Query(ctx, `SELECT `+assetCols+` FROM library_assets WHERE tenant_id=$1 ORDER BY created_at DESC`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	var assets []*LibraryAsset
+	byID := map[string]*LibraryAsset{}
+	for rows.Next() {
+		a, err := scanAsset(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		a.Clips = []LibraryClip{}
+		assets = append(assets, a)
+		byID[a.ID] = a
+	}
+	rows.Close()
+	clips, err := s.Clips(ctx, tenantID, false)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range clips {
+		if a := byID[c.AssetID]; a != nil {
+			a.Clips = append(a.Clips, c)
+		}
+	}
+	return assets, nil
+}
+
+// Clips del cliente (solo de videos listos). enabledOnly filtra los que el usuario desactivó.
+func (s *Store) Clips(ctx context.Context, tenantID string, enabledOnly bool) ([]LibraryClip, error) {
+	rows, err := s.db.Query(ctx, `SELECT c.id, c.asset_id, c.idx, c.start_s, c.duration_s, c.thumbnail, c.description, c.tags, c.enabled, a.path, a.width, a.height
+		FROM library_clips c JOIN library_assets a ON a.id=c.asset_id
+		WHERE c.tenant_id=$1 AND a.status='ready' AND ($2 = false OR c.enabled)
+		ORDER BY a.created_at DESC, c.idx`, tenantID, enabledOnly)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (LibraryClip, error) {
+		var c LibraryClip
+		err := r.Scan(&c.ID, &c.AssetID, &c.Idx, &c.StartS, &c.DurationS, &c.Thumbnail, &c.Description, &c.Tags, &c.Enabled, &c.Path, &c.Width, &c.Height)
+		return c, err
+	})
+}
+
+func (s *Store) SetClipEnabled(ctx context.Context, tenantID, clipID string, enabled bool) error {
+	tag, err := s.db.Exec(ctx, `UPDATE library_clips SET enabled=$3 WHERE id=$1 AND tenant_id=$2`, clipID, tenantID, enabled)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (s *Store) SetCreativeExcluded(ctx context.Context, campaignID, creativeID string, excluded bool) error {
+	tag, err := s.db.Exec(ctx, `UPDATE creatives SET excluded=$3 WHERE id=$1 AND campaign_id=$2`, creativeID, campaignID, excluded)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
 }

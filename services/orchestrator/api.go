@@ -25,6 +25,7 @@ type API struct {
 	svc      *Services
 	sealer   *Sealer
 	ctl      *AdsControl
+	library  *Library
 	apiKey   string
 	oauthKey []byte
 	mediaDir string
@@ -65,6 +66,11 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("PUT /v1/tenants/{id}/autopilot", a.putAutopilot)
 	mux.HandleFunc("POST /v1/tenants/{id}/assets", a.uploadAsset)
 	mux.HandleFunc("GET /v1/tenants/{id}/insights", a.tenantInsights)
+	mux.HandleFunc("GET /v1/tenants/{id}/library", a.listLibrary)
+	mux.HandleFunc("POST /v1/tenants/{id}/library", a.uploadLibrary)
+	mux.HandleFunc("DELETE /v1/tenants/{id}/library/{aid}", a.deleteLibraryAsset)
+	mux.HandleFunc("PATCH /v1/tenants/{id}/clips/{cid}", a.patchClip)
+	mux.HandleFunc("POST /v1/campaigns/{id}/creatives/{crid}/exclude", a.excludeCreative)
 	mux.HandleFunc("GET /v1/tenants/{id}/ad-accounts/meta/pixels", a.metaPixels)
 
 	mux.HandleFunc("POST /v1/campaigns", a.createCampaign)
@@ -532,11 +538,19 @@ func (a *API) createCampaign(w http.ResponseWriter, r *http.Request) {
 		AutoPublish       bool            `json:"auto_publish"`
 		ActivateOnPublish bool            `json:"activate_on_publish"`
 		Goal              string          `json:"goal"`
+		CreativeMode      string          `json:"creative_mode"`
+		OwnAssets         []string        `json:"own_assets"`
 	}
 	if !decode(w, r, &in) {
 		return
 	}
 	var problems []string
+	if in.CreativeMode != "" && !validModes[in.CreativeMode] {
+		problems = append(problems, "modo de video (ai|mix|own)")
+	}
+	if in.CreativeMode == "own" && len(in.OwnAssets) == 0 {
+		problems = append(problems, "elige al menos un video propio")
+	}
 	if in.Goal != "" && !validGoals[in.Goal] {
 		problems = append(problems, "objetivo (clicks|leads|registrations|purchases)")
 	}
@@ -594,6 +608,17 @@ func (a *API) createCampaign(w http.ResponseWriter, r *http.Request) {
 		TenantID: in.TenantID, Name: strings.TrimSpace(in.Name), Brief: in.Brief, Countries: in.Countries, Platforms: in.Platforms,
 		Language: in.Language, LandingURL: in.LandingURL, DailyBudgetCents: int64(in.DailyBudget*100 + 0.5), Currency: strings.ToUpper(in.Currency),
 		Variants: in.Variants, AgeMin: in.AgeMin, AutoPublish: in.AutoPublish, ActivateOnPublish: in.ActivateOnPublish, Goal: goalOr(in.Goal),
+		CreativeMode: modeOr(in.CreativeMode), OwnAssets: nonNil(in.OwnAssets),
+	}
+	if c.CreativeMode == "own" {
+		c.Variants = len(c.OwnAssets)
+		for _, id := range c.OwnAssets {
+			asset, err := a.store.GetAsset(r.Context(), id)
+			if err != nil || asset.TenantID != in.TenantID {
+				writeErr(w, 400, errors.New("uno de los videos elegidos no pertenece a este cliente"))
+				return
+			}
+		}
 	}
 	if err := a.store.CreateCampaign(r.Context(), c); err != nil {
 		storeErr(w, err)
@@ -641,6 +666,18 @@ func (a *API) getCampaign(w http.ResponseWriter, r *http.Request) {
 
 // approveCampaign: un humano revisó los videos y autoriza publicar.
 func (a *API) approveCampaign(w http.ResponseWriter, r *http.Request) {
+	if crs, err := a.store.Creatives(r.Context(), r.PathValue("id")); err == nil {
+		ok := false
+		for _, cr := range crs {
+			if cr.Approved && !cr.Excluded {
+				ok = true
+			}
+		}
+		if !ok {
+			writeErr(w, 409, errors.New("excluiste todas las variantes: deja al menos una para publicar"))
+			return
+		}
+	}
 	ok, err := a.store.TransitionCampaign(r.Context(), r.PathValue("id"), "review", "approved")
 	if err != nil {
 		storeErr(w, err)

@@ -6,9 +6,12 @@ duración, voz en off, CTA y el aviso legal obligatorio de cada jurisdicción.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
+
+from pathlib import Path
 
 import anthropic
 from fastapi import FastAPI, HTTPException
@@ -34,6 +37,7 @@ class Scene(BaseModel):
     stock_query: str = Field(description="2 a 4 palabras clave EN INGLÉS para buscar un clip de video de stock que ilustre la escena, "
                              "p. ej. 'roulette wheel closeup', 'business team laptop', 'phone payment'. Sin marcas ni personas famosas.")
     duration_s: float = Field(description="Duración de la escena en segundos (2 a 5)")
+    clip_id: str = Field(description="ID de un clip de la biblioteca del cliente que ilustre esta escena, o cadena vacía si no hay biblioteca o ninguno encaja")
 
 
 class Script(BaseModel):
@@ -65,6 +69,9 @@ class ScriptsRequest(BaseModel):
     anthropic_api_key: str = ""  # la que el usuario guardó en el panel
     goal: str = "clicks"  # clicks | leads | registrations | purchases
     insights: dict | None = None  # ganadores/perdedores de campañas anteriores
+    mode: str = "ai"  # ai | mix (clips propios + IA) | own (videos propios tal cual)
+    library: list[dict] = []  # mix: [{id, description, tags, duration_s, orientation}]
+    own_videos: list[dict] = []  # own: [{id, name, description, duration_s}]
 
 
 GOALS = {
@@ -168,7 +175,7 @@ Marca:
 {json.dumps(req.brand, ensure_ascii=False, indent=2)}
 
 Brief del cliente:
-{req.brief if isinstance(req.brief, str) else json.dumps(req.brief, ensure_ascii=False, indent=2)}{_insights_text(req.insights)}"""
+{req.brief if isinstance(req.brief, str) else json.dumps(req.brief, ensure_ascii=False, indent=2)}{_insights_text(req.insights)}{_mode_text(req)}"""
 
 
 def _key(req_key: str) -> str:
@@ -218,6 +225,22 @@ def _call_api(user: str, client: anthropic.Anthropic, system: str) -> BaseModel:
 
 
 def _offline_variants(req: ScriptsRequest) -> ScriptSet:
+    out = _offline_base(req)
+    if req.mode == "own":
+        for v, vid in zip(out.variants, req.own_videos):
+            v.angle = (vid.get("name") or "Video propio").rsplit(".", 1)[0][:40]
+            v.scenes = []
+            v.voiceover = ""
+    elif req.mode == "mix" and req.library:
+        k = 0
+        for v in out.variants:
+            for sc in v.scenes:
+                sc.clip_id = req.library[k % len(req.library)]["id"]
+                k += 1
+    return out
+
+
+def _offline_base(req: ScriptsRequest) -> ScriptSet:
     disclaimer_parts = [f"{req.age_min}+"]
     for ds in req.required_disclaimers.values():
         if ds and ds[0] not in disclaimer_parts:
@@ -242,13 +265,13 @@ def _offline_variants(req: ScriptsRequest) -> ScriptSet:
             cta="Conoce más",
             disclaimer=disclaimer,
             scenes=[
-                Scene(text=name, visual="logo sobre fondo con luces", duration_s=2.5,
+                Scene(clip_id="", text=name, visual="logo sobre fondo con luces", duration_s=2.5,
                       stock_query="business team office" if req.kind == "b2b" else "casino lights"),
-                Scene(text=angle, visual="mesa de juego con luces de neón", duration_s=3.5,
+                Scene(clip_id="", text=angle, visual="mesa de juego con luces de neón", duration_s=3.5,
                       stock_query="data dashboard laptop" if req.kind == "b2b" else "roulette wheel"),
-                Scene(text="Resultados medibles" if req.kind == "b2b" else "Con licencia y seguro", visual="gráficas y escudo", duration_s=3,
+                Scene(clip_id="", text="Resultados medibles" if req.kind == "b2b" else "Con licencia y seguro", visual="gráficas y escudo", duration_s=3,
                       stock_query="growth chart screen" if req.kind == "b2b" else "phone payment"),
-                Scene(text=f"Conoce más · {disclaimer}", visual="logo y botón", duration_s=3, stock_query="city night lights"),
+                Scene(clip_id="", text=f"Conoce más · {disclaimer}", visual="logo y botón", duration_s=3, stock_query="city night lights"),
             ],
             hashtags=["casino", "entretenimiento"],
         ))
@@ -266,11 +289,21 @@ def healthz():
 @app.post("/v1/scripts", response_model=ScriptSet)
 def scripts(req: ScriptsRequest):
     req.variants = max(1, min(req.variants, 10))
+    if req.mode == "own":
+        req.variants = len(req.own_videos)
+        if not req.own_videos:
+            raise HTTPException(400, "modo own sin videos")
     key = _key(req.anthropic_api_key)
     if not key:
         return _offline_variants(req)
     result = _call(_brief_text(req), key, SYSTEM_B2B if req.kind == "b2b" else SYSTEM)
-    return ScriptSet(variants=result.variants[: req.variants])
+    variants = result.variants[: req.variants]
+    if req.mode == "own":
+        if len(variants) < len(req.own_videos):
+            raise HTTPException(502, "la IA no escribió un texto para cada video; reintenta")
+        for v in variants:
+            v.scenes = []
+    return ScriptSet(variants=variants)
 
 
 @app.post("/v1/scripts/revise", response_model=Script)
@@ -319,3 +352,104 @@ def verify_key(req: VerifyRequest):
     except anthropic.APIConnectionError as e:
         raise HTTPException(502, f"no se pudo conectar con Claude: {e}")
     return {"ok": True, "model": MODEL}
+
+
+def _mode_text(req: ScriptsRequest) -> str:
+    """Instrucciones según de dónde salen las imágenes del video."""
+    if req.mode == "mix" and req.library:
+        lines = "\n".join(
+            f"- {c['id']} · {c.get('duration_s', 0):.1f}s · {c.get('orientation', '')} · {c.get('description') or 'sin descripción'}"
+            + (f" · etiquetas: {', '.join(c.get('tags') or [])}" if c.get("tags") else "")
+            for c in req.library)
+        return f"""
+
+Biblioteca de video propia del cliente (material real de alta calidad). Construye las escenas a partir de estos clips:
+{lines}
+
+Reglas de la biblioteca:
+- En cada escena pon en `clip_id` el ID exacto del clip que mejor ilustre el texto. Prefiere SIEMPRE clips propios antes que stock.
+- No repitas el mismo clip dentro de una variante; entre variantes sí puedes reutilizarlos.
+- Ajusta `duration_s` a la duración del clip cuando tenga sentido (2 a 5 s).
+- Solo si ningún clip encaja con una escena deja `clip_id` vacío y rellena `stock_query`."""
+    if req.mode == "own" and req.own_videos:
+        lines = "\n".join(
+            f"{i + 1}. «{v.get('name', '')}» · {v.get('duration_s', 0):.0f}s · contenido: {v.get('description') or 'sin descripción'}"
+            for i, v in enumerate(req.own_videos))
+        return f"""
+
+El cliente ya tiene sus videos terminados y se publicarán TAL CUAL. Tu trabajo es solo el texto del anuncio.
+Escribe exactamente {len(req.own_videos)} variantes, en el mismo orden que esta lista (variante 1 = video 1, etc.):
+{lines}
+
+Para cada variante: `angle` = de qué trata ese video en 2-4 palabras; headline, primary_text, description y cta que
+complementen lo que se ve en el video; disclaimer como siempre; `scenes` = lista vacía; `voiceover` = cadena vacía."""
+    return ""
+
+
+# ---------- descripción de clips (biblioteca) ----------
+
+
+class ClipDesc(BaseModel):
+    id: str
+    description: str = Field(description="Qué se ve en el clip, en español, máx. 15 palabras. Concreto: objetos, personas, acción, ambiente, colores.")
+    tags: list[str] = Field(description="3 a 6 etiquetas cortas en español (p. ej. 'ruleta', 'celular', 'oficina', 'noche', 'dinero')")
+
+
+class ClipDescSet(BaseModel):
+    summary: str = Field(description="Resumen del video completo en español, máx. 30 palabras")
+    clips: list[ClipDesc]
+
+
+class DescribeClip(BaseModel):
+    id: str
+    thumbnail: str
+
+
+class DescribeRequest(BaseModel):
+    anthropic_api_key: str = ""
+    filename: str = ""
+    clips: list[DescribeClip]
+
+
+MEDIA_DIR = Path(os.getenv("MEDIA_DIR", "/data")).resolve()
+DESCRIBE_BATCH = 12
+
+
+def _thumb_block(path: str) -> dict | None:
+    p = Path(path).resolve()
+    if not str(p).startswith(str(MEDIA_DIR / "library")) or not p.is_file() or p.stat().st_size > 4_000_000:
+        return None
+    return {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.b64encode(p.read_bytes()).decode()}}
+
+
+@app.post("/v1/clips/describe", response_model=ClipDescSet)
+def describe_clips(req: DescribeRequest):
+    """Mira un fotograma de cada clip y lo describe para que la IA sepa qué material hay."""
+    key = _key(req.anthropic_api_key)
+    if not key:
+        return ClipDescSet(summary=req.filename, clips=[ClipDesc(id=c.id, description="", tags=[]) for c in req.clips])
+    client = anthropic.Anthropic(api_key=key)
+    out: list[ClipDesc] = []
+    summaries: list[str] = []
+    for i in range(0, len(req.clips), DESCRIBE_BATCH):
+        batch = req.clips[i:i + DESCRIBE_BATCH]
+        content: list[dict] = [{"type": "text", "text": f"Fotogramas de clips del video «{req.filename}». Describe cada uno."}]
+        for c in batch:
+            block = _thumb_block(c.thumbnail)
+            if block:
+                content += [{"type": "text", "text": f"Clip id={c.id}:"}, block]
+        try:
+            resp = client.beta.messages.parse(
+                model=MODEL, max_tokens=8000,
+                system="Catalogas material de video para una agencia de publicidad. Describe con precisión lo que se ve, sin inventar.",
+                thinking={"type": "adaptive"}, output_config={"effort": "low"},
+                betas=["server-side-fallback-2026-07-01"], fallbacks="default",
+                messages=[{"role": "user", "content": content}], output_format=ClipDescSet,
+            )
+        except anthropic.APIError as e:
+            raise HTTPException(502, f"Claude: {e}")
+        if resp.stop_reason == "refusal" or resp.parsed_output is None:
+            continue
+        out += resp.parsed_output.clips
+        summaries.append(resp.parsed_output.summary)
+    return ClipDescSet(summary=summaries[0] if summaries else req.filename, clips=out)

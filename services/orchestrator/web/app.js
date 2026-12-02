@@ -38,7 +38,10 @@ function ago(d) {
 }
 const fullDate = (d) => new Date(d).toLocaleString("es", { dateStyle: "medium", timeStyle: "short" });
 const initials = (n) => (n || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
-const mediaURL = (p) => (p ? "/media/" + p.replace(/^.*?\/(videos|assets)\//, "$1/") + "?key=" + encodeURIComponent(S.key) : "");
+const mediaURL = (p, frag = "") => (p ? "/media/" + p.replace(/^.*?\/(videos|assets|library)\//, "$1/") + "?key=" + encodeURIComponent(S.key) + frag : "");
+const mmss = (s) => `${Math.floor((s || 0) / 60)}:${String(Math.round((s || 0) % 60)).padStart(2, "0")}`;
+const gb = (b) => (b / 1073741824).toFixed(1).replace(".", ",") + " GB";
+const mb = (b) => (b / 1048576 >= 1024 ? gb(b) : Math.round(b / 1048576) + " MB");
 const assetURL = (u) => (u ? u + (u.includes("?") ? "&" : "?") + "key=" + encodeURIComponent(S.key) : "");
 
 // ───────────────────────── iconos ─────────────────────────
@@ -478,6 +481,8 @@ const EVENTS = {
   retried: ["Reintentada", "refresh", ""],
   learning_applied: ["La IA usó lo aprendido", "trend", "gold", (d) => `${d.winners} ángulos ganadores a evolucionar · ${d.losers} perdedores descartados`],
   autopilot_fatigue: ["Creativos agotados", "refresh", "gold", () => "El piloto lanzará creativos nuevos antes de lo previsto"],
+  library_used: ["Usó tu biblioteca de video", "film", "gold", (d) => `${d.clips} clips tuyos disponibles para las escenas`],
+  library_empty: ["Biblioteca vacía", "film", "", () => "No había clips listos: se usó la IA con stock"],
 };
 
 const PIPE = [["Guiones", "spark"], ["Videos", "film"], ["Revisión", "eye"], ["Publicación", "send"], ["En vivo", "trend"]];
@@ -505,7 +510,8 @@ async function viewCampaign(id, quiet) {
   const hasPubs = d.publications.length > 0;
 
   const actions = [];
-  if (c.status === "review") actions.push(html`<button class="btn primary" data-act="approve" data-id="${c.id}" data-busy=" Aprobando…">${ic("check")} Aprobar y publicar</button>`);
+  const included = d.creatives.filter((x) => x.approved && !x.excluded).length;
+  if (c.status === "review") actions.push(html`<button class="btn primary" data-act="approve" data-id="${c.id}" data-busy=" Aprobando…" ${included ? "" : "disabled"}>${ic("check")} Aprobar y publicar ${included ? `(${included})` : ""}</button>`);
   if (c.status === "live" && pubs.length) {
     if (activeAds < pubs.length) actions.push(html`<button class="btn primary" data-act="activate" data-id="${c.id}" data-busy=" Activando…">${ic("play")} Activar anuncios</button>`);
     if (activeAds > 0) actions.push(html`<button class="btn" data-act="pause" data-id="${c.id}" data-busy=" Pausando…">${ic("pause")} Pausar</button>`);
@@ -548,7 +554,7 @@ async function viewCampaign(id, quiet) {
     <div class="row" style="margin:8px 0 14px;justify-content:space-between">
       <h3 style="margin:0;font-size:16px">Variantes ${d.creatives.length ? html`<span class="muted" style="font-weight:500">· ${d.creatives.filter((x) => x.approved).length} aprobadas</span>` : ""}</h3>
     </div>
-    ${d.creatives.length ? html`<div class="variants">${d.creatives.map((cr) => variantCard(cr, mByCreative[cr.id]))}</div>`
+    ${d.creatives.length ? html`<div class="variants">${d.creatives.map((cr) => variantCard(cr, mByCreative[cr.id], c))}</div>`
       : html`<div class="card"><div class="empty"><div class="e-ic">${ic("spark")}</div><h3>${IN_PROGRESS.has(c.status) ? "La IA está trabajando" : "Sin variantes"}</h3><p>${IN_PROGRESS.has(c.status) ? "Los guiones y videos aparecerán aquí en unos minutos." : "Esta campaña no generó variantes."}</p></div></div>`}
 
     <div class="grid g3" style="margin-top:22px">
@@ -594,14 +600,16 @@ async function viewCampaign(id, quiet) {
 }
 
 const FMTS = [["9x16", "9:16"], ["1x1", "1:1"], ["16x9", "16:9"]];
-function variantCard(cr, m) {
+function variantCard(cr, m, camp = {}) {
   const s = cr.script || {};
+  const src = s.source_asset ? html`<span class="pill violet">${ic("film")} Tu video</span>` : (s.scenes || []).some((x) => x.clip_id) ? html`<span class="pill violet">${ic("film")} Tus clips + IA</span>` : "";
+  const canExclude = camp.status === "review" && cr.approved;
   const vids = cr.videos || {};
   const first = FMTS.find(([f]) => vids[f]);
   const comp = cr.compliance || {};
   const viol = (comp.violations || []);
   return html`
-  <div class="card variant">
+  <div class="card variant ${cr.excluded ? "excluded" : ""}">
     <div class="v-media ${first ? "f" + first[0] : ""}" data-variant="${cr.id}">
       ${first ? html`
         <video src="${mediaURL(vids[first[0]].path)}" poster="${mediaURL(vids[first[0]].thumbnail)}" controls playsinline preload="none"></video>
@@ -610,7 +618,7 @@ function variantCard(cr, m) {
       : html`<div class="ph">${cr.approved ? html`${raw('<span class="spin" style="width:26px;height:26px;border:2.5px solid var(--muted);border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite"></span>')}<span>Creando video…</span>` : html`${ic("shield")}<span>No pasó la revisión</span>`}</div>`}
     </div>
     <div class="v-body">
-      <div class="row" style="justify-content:space-between"><div class="v-angle">${s.angle || `Variante ${cr.variant + 1}`}</div>${cr.approved ? html`<span class="pill ok">${ic("check")} Aprobada</span>` : html`<span class="pill bad">${ic("x")} Rechazada</span>`}</div>
+      <div class="row" style="justify-content:space-between"><div class="v-angle">${s.angle || `Variante ${cr.variant + 1}`}</div><div class="row" style="gap:6px">${src}${cr.excluded ? html`<span class="pill">Excluida</span>` : cr.approved ? html`<span class="pill ok">${ic("check")} Aprobada</span>` : html`<span class="pill bad">${ic("x")} Rechazada</span>`}</div></div>
       <div class="v-head">${s.headline}</div>
       <div class="v-copy">${s.primary_text}</div>
       ${s.cta ? html`<span class="tag v-cta">${s.cta}</span>` : ""}
@@ -624,6 +632,7 @@ function variantCard(cr, m) {
           ${m.conversions ? html`<div><b>${num(m.conversions)}</b><span>Conversiones</span></div>` : ""}
         </div>
         <div class="row">${m.status.map(([p, st]) => html`<span class="pill ${st === "active" ? "ok" : ""}">${p === "meta" ? "Meta" : "Google"} · ${st === "active" ? "activo" : "en pausa"}</span>`)}</div>` : ""}
+      ${canExclude ? html`<button class="btn sm ${cr.excluded ? "primary" : "danger"}" style="align-self:flex-start" data-act="exclude" data-camp="${camp.id}" data-id="${cr.id}" data-v="${cr.excluded ? "0" : "1"}">${cr.excluded ? html`${ic("check")} Incluir de nuevo` : html`${ic("x")} No publicar esta variante`}</button>` : ""}
     </div>
   </div>`;
 }
@@ -649,7 +658,7 @@ async function viewClients() {
   if (location.hash.includes("?nuevo")) openNewClient();
 }
 
-const CLIENT_TABS = [["marca", "palette", "Marca"], ["cuentas", "link", "Cuentas"], ["licencias", "license", "Licencias"], ["piloto", "zap", "Piloto automático"], ["rendimiento", "trend", "Rendimiento"], ["campanas", "mega", "Campañas"]];
+const CLIENT_TABS = [["marca", "palette", "Marca"], ["biblioteca", "film", "Biblioteca de video"], ["cuentas", "link", "Cuentas"], ["licencias", "license", "Licencias"], ["piloto", "zap", "Piloto automático"], ["rendimiento", "trend", "Rendimiento"], ["campanas", "mega", "Campañas"]];
 async function viewClient(id, tab = "marca") {
   setPage({ title: "Cliente", crumbs: [["#/clientes", "Clientes"]] });
   setContent(skeleton());
@@ -666,6 +675,7 @@ async function viewClient(id, tab = "marca") {
   else if (tab === "licencias") body = clientLicenses(d);
   else if (tab === "piloto") body = clientAutopilot(d);
   else if (tab === "rendimiento") body = await clientPerformance(d);
+  else if (tab === "biblioteca") body = await clientLibrary(d);
   else body = await clientCampaigns(d);
   setContent(html`
     <div class="client-hero" style="margin:4px 0 22px">
@@ -893,6 +903,7 @@ function clientAutopilot(d) {
         <div class="card-body stack">
           <div class="field"><label>Presupuesto diario</label><div class="input-group"><input class="input" name="daily_budget" type="number" min="1" step="0.01" value="${a.daily_budget}"><select class="input" name="currency" style="max-width:96px">${CURRENCIES.map((c) => html`<option ${c === a.currency ? "selected" : ""}>${c}</option>`)}</select></div><span class="hint">Por plataforma y por campaña activa.</span></div>
           <div class="field"><label>Renovar creativos cada</label><select class="input" name="every_days">${[3, 7, 14, 30].map((n) => html`<option value="${n}" ${n === a.every_days ? "selected" : ""}>${n} días</option>`)}</select></div>
+          <div class="field"><label>Videos</label><select class="input" name="video_mode"><option value="ai" ${a.video_mode !== "mix" ? "selected" : ""}>La IA crea los videos</option><option value="mix" ${a.video_mode === "mix" ? "selected" : ""}>Combinar con mi biblioteca de video</option></select><span class="hint">"Combinar" usa tus clips de la Biblioteca en cada escena.</span></div>
           <div class="field"><label>Variantes por campaña</label><select class="input" name="variants">${[2, 3, 4, 5, 6].map((n) => html`<option value="${n}" ${n === a.variants ? "selected" : ""}>${n} variantes</option>`)}</select></div>
           <div class="field"><label>Idioma</label><select class="input" name="language">${Object.entries(LANGS).map(([k, l]) => html`<option value="${k}" ${k === a.language ? "selected" : ""}>${l}</option>`)}</select></div>
           <div class="field"><label>Plataformas</label><div class="row">${["meta", "google"].map((p) => html`<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" name="platforms" value="${p}" ${a.platforms.includes(p) ? "checked" : ""} style="accent-color:var(--gold);width:16px;height:16px">${p === "meta" ? "Meta" : "Google"}</label>`)}</div></div>
@@ -1161,6 +1172,7 @@ async function openNewCampaign(tenantId) {
         <div class="field"><label>Nombre de la campaña</label><input class="input" name="name" placeholder="Ej.: Lanzamiento diciembre" required></div>
       </div>
       <div class="field"><label>Brief</label><textarea class="input" name="brief" rows="5" required placeholder="Qué vendes, a quién, qué lo hace especial y qué quieres lograr (registros, demos, visitas…)."></textarea><span class="hint">Cuanto más concreto, mejores guiones.</span></div>
+      <div class="field"><label>¿Cómo se hacen los videos?</label><div data-vsrc><div class="skeleton" style="height:84px"></div></div></div>
       <div class="field"><label>¿Qué resultado quieres?</label>${goalSelect("clicks")}<span class="hint" data-goal-hint>${GOALS.clicks[1]}</span></div>
       <div class="field"><label>Países</label>${chips("countries", ["MX"])}</div>
       <div class="field"><label>URL de destino</label><input class="input" name="landing_url" type="url" placeholder="https://…" required></div>
@@ -1170,9 +1182,9 @@ async function openNewCampaign(tenantId) {
       </div>
       <div class="grid g2">
         <div class="field"><label>Plataformas</label><div class="row" style="height:40px">${["meta", "google"].map((p) => html`<label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" name="platforms" value="${p}" checked style="accent-color:var(--gold);width:16px;height:16px">${p === "meta" ? "Meta" : "Google"}</label>`)}</div></div>
-        <div class="field"><label>Variantes: <b data-out="variants">3</b></label><input type="range" name="variants" min="1" max="6" value="3" data-range="variants"></div>
+        <div class="field" data-variants-field><label>Variantes: <b data-out="variants">3</b></label><input type="range" name="variants" min="1" max="6" value="3" data-range="variants"></div>
       </div>
-      <div class="field"><label>Modo</label>
+      <div class="field"><label>Antes de publicar</label>
         <div class="stack" style="gap:10px">
           <label class="choice on"><input type="radio" name="mode" value="review" checked><div class="ic">${ic("eye")}</div><div><b>Revisar antes de publicar</b><span>Te avisa cuando los videos estén listos y publicas con un clic.</span></div></label>
           <label class="choice"><input type="radio" name="mode" value="paused"><div class="ic">${ic("pause")}</div><div><b>Publicar en pausa</b><span>Crea todo en Meta y Google, pero no gasta hasta que lo actives.</span></div></label>
@@ -1182,6 +1194,134 @@ async function openNewCampaign(tenantId) {
     </div>
     <div class="d-foot"><button type="button" class="btn" data-act="close">Cancelar</button><button class="btn primary" type="submit" data-busy=" Creando…">${ic("spark")} Crear campaña</button></div>
   </form>`);
+  renderVideoSource($("form[data-form=new-campaign]"), sel);
+}
+
+// ───────────────────────── origen de los videos ─────────────────────────
+async function renderVideoSource(form, tenantId) {
+  const box = form && $("[data-vsrc]", form);
+  if (!box) return;
+  let lib = { assets: [] };
+  try { lib = await GET(`/v1/tenants/${tenantId}/library`); } catch {}
+  if (!box.isConnected) return;
+  const ready = lib.assets.filter((a) => a.status === "ready");
+  const clips = ready.reduce((n, a) => n + a.clips.filter((c) => c.enabled).length, 0);
+  const has = ready.length > 0;
+  const def = has ? "mix" : "ai";
+  const choice = (v, icon, title, sub, disabled) => html`<label class="choice ${v === def ? "on" : ""} ${disabled ? "disabled" : ""}"><input type="radio" name="video_mode" value="${v}" ${v === def ? "checked" : ""} ${disabled ? "disabled" : ""}><div class="ic">${ic(icon)}</div><div><b>${title}</b><span>${sub}</span></div></label>`;
+  box.innerHTML = out(html`
+    <div class="choice-grid three">
+      ${choice("ai", "spark", "La IA crea el video", "Guion, clips de stock, texto animado y voz.", false)}
+      ${choice("mix", "film", "Combinado", has ? `La IA arma los anuncios con tus ${clips} clips.` : "Sube videos a tu Biblioteca para usarlo.", !has)}
+      ${choice("own", "play", "Mis videos tal cual", has ? "Publica tus videos; la IA solo escribe los textos." : "Sube videos a tu Biblioteca para usarlo.", !has)}
+    </div>
+    ${has ? "" : html`<div class="hint" style="margin-top:8px">${ic("info")} Sube tus videos en <a href="#/clientes/${tenantId}/biblioteca" style="text-decoration:underline">Clientes → Biblioteca de video</a>.</div>`}
+    <div data-own-picker hidden style="margin-top:12px">
+      <div class="label" style="margin-bottom:8px">Elige los videos (uno por anuncio)</div>
+      <div class="own-grid">${ready.map((a) => html`<label class="own-pick"><input type="checkbox" name="own_assets" value="${a.id}"><img src="${mediaURL(a.thumbnail)}" alt=""><div><b>${a.filename}</b><span>${mmss(a.duration_s)} · ${a.width}×${a.height}</span></div></label>`)}</div>
+    </div>`);
+  syncVideoMode(form);
+}
+
+function syncVideoMode(form) {
+  const m = $("input[name=video_mode]:checked", form)?.value || "ai";
+  const picker = $("[data-own-picker]", form);
+  if (picker) picker.hidden = m !== "own";
+  const vf = $("[data-variants-field]", form);
+  if (vf) vf.style.visibility = m === "own" ? "hidden" : "";
+}
+
+// ───────────────────────── biblioteca de video ─────────────────────────
+async function clientLibrary(d) {
+  const t = d.tenant;
+  const lib = await GET(`/v1/tenants/${t.id}/library`);
+  const assets = lib.assets;
+  if (assets.some((a) => a.status === "processing")) {
+    poll(async () => {
+      if (!location.hash.includes("/biblioteca")) return stopPoll();
+      if ($("#overlay") || $(".upload-row")) return; // no interrumpir subidas ni previsualizaciones
+      const y = window.scrollY; await route(); window.scrollTo(0, y);
+    }, 5000);
+  }
+  const statusPill = (a) => a.status === "ready" ? html`<span class="pill ok">${ic("check")} Lista · ${a.clips.length} ${a.clips.length === 1 ? "clip" : "clips"}</span>`
+    : a.status === "failed" ? html`<span class="pill bad">${ic("alert")} Error</span>`
+    : html`<span class="pill info live"><span class="dot"></span>Analizando…</span>`;
+  return html`
+    <div class="banner info" style="margin-bottom:18px">${ic("film")}<div class="grow"><b>Tu material, tu calidad</b>Sube tus videos de alta gama. La plataforma los corta en clips, la IA mira cada uno y los etiqueta. Luego, al crear una campaña, eliges: <strong>la IA crea el video</strong>, <strong>combinado</strong> (la IA arma los anuncios con tus clips) o <strong>tus videos tal cual</strong>.</div></div>
+    <label class="drop lib-drop" data-drop="library">
+      <div class="prev">${ic("upload")}</div>
+      <div style="flex:1"><b>Sube tus videos</b><div class="small muted">Arrástralos aquí o haz clic. MP4, MOV, M4V, WEBM o MKV · hasta 4 GB cada uno · puedes subir varios a la vez.</div></div>
+      <div class="small muted hide-m">Espacio libre en el servidor: <b>${gb(lib.free_bytes)}</b></div>
+      <input type="file" accept="video/*,.mkv" multiple hidden data-library-upload data-id="${t.id}">
+    </label>
+    <div data-uploads class="stack" style="gap:8px;margin:12px 0"></div>
+    ${assets.length ? html`<div class="stack" style="gap:16px">${assets.map((a) => html`
+      <div class="card lib-asset">
+        <div class="lib-head">
+          <button class="lib-thumb" data-act="play-asset" data-src="${mediaURL(a.path)}" ${a.status === "ready" ? "" : "disabled"} title="Ver video">${a.thumbnail ? html`<img src="${mediaURL(a.thumbnail)}" alt="">` : ic("film")}<span class="lib-play">${ic("play")}</span></button>
+          <div style="flex:1;min-width:0">
+            <div class="row" style="gap:8px"><b style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${a.filename}</b>${statusPill(a)}</div>
+            <div class="small muted">${a.duration_s ? `${mmss(a.duration_s)} · ${a.width}×${a.height} · ` : ""}${mb(a.size_bytes)} · subido ${ago(a.created_at)}</div>
+            ${a.summary && a.summary !== a.filename ? html`<div class="small" style="margin-top:4px;color:var(--text-2)">${a.summary}</div>` : ""}
+            ${a.status === "failed" ? html`<div class="small" style="color:var(--bad);margin-top:4px">${a.error}</div>` : ""}
+          </div>
+          <button class="btn ghost sm icon danger" data-act="rm-asset" data-id="${t.id}" data-aid="${a.id}" data-name="${a.filename}" title="Eliminar">${ic("trash")}</button>
+        </div>
+        ${a.clips.length ? html`<div class="clip-grid">${a.clips.map((c) => html`
+          <div class="clip ${c.enabled ? "" : "off"}">
+            <button class="clip-thumb" data-act="play-asset" data-src="${mediaURL(a.path, `#t=${c.start_s.toFixed(2)},${(c.start_s + c.duration_s).toFixed(2)}`)}" title="Ver clip"><img src="${mediaURL(c.thumbnail)}" alt="" loading="lazy"><span class="clip-time">${mmss(c.start_s)} · ${c.duration_s.toFixed(1)}s</span></button>
+            <div class="clip-body">
+              <div class="small">${c.description || html`<span class="muted">Sin descripción (conecta Claude en Ajustes)</span>`}</div>
+              ${c.tags && c.tags.length ? html`<div class="clip-tags">${c.tags.map((x) => html`<span>${x}</span>`)}</div>` : ""}
+              <label class="row small" style="gap:8px;cursor:pointer;margin-top:auto"><span class="switch sm"><input type="checkbox" data-clip-toggle data-id="${t.id}" data-cid="${c.id}" ${c.enabled ? "checked" : ""}><span></span></span>${c.enabled ? "Se usa en anuncios" : "No usar"}</label>
+            </div>
+          </div>`)}</div>` : ""}
+      </div>`)}</div>`
+    : html`<div class="card"><div class="empty"><div class="e-ic">${ic("film")}</div><h3>Tu biblioteca está vacía</h3><p>Sube tus mejores videos: tomas del producto, del casino, del equipo, testimonios… Cuantos más subas, más variados serán los anuncios.</p></div></div>`}`;
+}
+
+function uploadWithProgress(url, file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    xhr.setRequestHeader("X-API-Key", S.key);
+    xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
+    xhr.onload = () => {
+      let data = null;
+      try { data = JSON.parse(xhr.responseText); } catch {}
+      if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+      else reject(new Error((data && data.error) || `Error ${xhr.status}`));
+    };
+    xhr.onerror = () => reject(new Error("Se cortó la conexión durante la subida"));
+    const body = new FormData();
+    body.append("file", file);
+    xhr.send(body);
+  });
+}
+
+async function uploadLibraryFiles(input) {
+  const files = [...input.files];
+  const box = $("[data-uploads]");
+  if (!files.length || !box) return;
+  for (const file of files) {
+    const row = document.createElement("div");
+    row.className = "upload-row";
+    row.innerHTML = out(html`<div class="row" style="justify-content:space-between"><b class="small">${file.name}</b><span class="small muted" data-p>0 %</span></div><div class="progress"><span style="width:0%"></span></div>`);
+    box.appendChild(row);
+    try {
+      await uploadWithProgress(`/v1/tenants/${input.dataset.id}/library`, file, (p) => {
+        $("[data-p]", row).textContent = `${Math.round(p * 100)} % de ${mb(file.size)}`;
+        $(".progress span", row).style.width = `${p * 100}%`;
+      });
+      $("[data-p]", row).textContent = "Subido. Analizando…";
+    } catch (err) {
+      $("[data-p]", row).textContent = err.message;
+      row.classList.add("failed");
+      toast(`${file.name}: ${err.message}`, "bad");
+    }
+  }
+  toast(files.length > 1 ? "Videos subidos. La IA los está analizando." : "Video subido. La IA lo está analizando.");
+  setTimeout(() => route(), 800);
 }
 
 // ───────────────────────── conexión con un clic ─────────────────────────
@@ -1322,6 +1462,15 @@ const ACT = {
       <div class="d-foot"><button type="button" class="btn" data-act="close">Cancelar</button><button class="btn primary" type="submit">${ic("check")} Usar este píxel</button></div>
     </form>`, true);
   }),
+  "exclude": (el) => busy(el, async () => {
+    await api("POST", `/v1/campaigns/${el.dataset.camp}/creatives/${el.dataset.id}/exclude`, { excluded: el.dataset.v === "1" });
+    const y = window.scrollY; await route(); window.scrollTo(0, y);
+  }),
+  "play-asset": (el) => openOverlay(html`<div class="zoom"><video src="${el.dataset.src}" controls autoplay playsinline style="max-width:92vw;max-height:86vh;border-radius:12px;background:#000"></video><div class="row end" style="margin-top:10px"><button class="btn" data-act="close">${ic("x")} Cerrar</button></div></div>`, true),
+  "rm-asset": async (el) => {
+    if (!(await confirmBox(`¿Eliminar «${el.dataset.name}»?`, "Se borra el video y sus clips de la biblioteca. Los anuncios ya creados no cambian.", "Eliminar"))) return;
+    await api("DELETE", `/v1/tenants/${el.dataset.id}/library/${el.dataset.aid}`); toast("Video eliminado"); route();
+  },
   "rm-key": async () => {
     if (!(await confirmBox("¿Quitar la clave de Claude?", "Los guiones se generarán con plantillas hasta que agregues otra.", "Quitar"))) return;
     await api("DELETE", "/v1/settings/anthropic_api_key"); toast("Clave eliminada"); route();
@@ -1436,7 +1585,7 @@ const FORMS = {
       countries: (f.get("countries") || "").split(",").filter(Boolean), platforms: f.getAll("platforms"),
       language: f.get("language"), landing_url: f.get("landing_url").trim(), daily_budget: parseFloat(f.get("daily_budget")) || 0,
       currency: f.get("currency"), variants: +f.get("variants"), every_days: +f.get("every_days"), activate: f.get("activate") === "on",
-      goal: f.get("goal"),
+      goal: f.get("goal"), video_mode: f.get("video_mode"),
     };
     if (cfg.enabled && !cfg.platforms.length) throw new Error("Elige al menos una plataforma");
     await api("PUT", `/v1/tenants/${form.dataset.id}/autopilot`, cfg);
@@ -1479,6 +1628,7 @@ const FORMS = {
   async "new-campaign"(form) {
     const f = fd(form);
     const mode = f.get("mode");
+    if (f.get("video_mode") === "own" && !f.getAll("own_assets").length) throw new Error("Elige al menos uno de tus videos");
     const countries = (f.get("countries") || "").split(",").filter(Boolean);
     if (!countries.length) throw new Error("Agrega al menos un país");
     const platforms = f.getAll("platforms");
@@ -1487,7 +1637,7 @@ const FORMS = {
       tenant_id: f.get("tenant_id"), name: f.get("name").trim(), brief: f.get("brief").trim(), countries, platforms,
       language: f.get("language"), landing_url: f.get("landing_url").trim(), daily_budget: parseFloat(f.get("daily_budget")),
       currency: f.get("currency"), variants: +f.get("variants"), auto_publish: mode !== "review", activate_on_publish: mode === "auto",
-      goal: f.get("goal"),
+      goal: f.get("goal"), creative_mode: f.get("video_mode") || "ai", own_assets: f.getAll("own_assets"),
     });
     S.lastTenant = f.get("tenant_id");
     closeOverlay();
@@ -1542,6 +1692,17 @@ document.addEventListener("change", async (e) => {
     $$(`input[name="${t.name}"]`, t.form || document).forEach((r) => r.closest(".choice").classList.toggle("on", r.checked));
   }
   if (t.matches("input[type=color]")) t.nextElementSibling.textContent = t.value;
+  if (t.matches("[data-library-upload]")) return uploadLibraryFiles(t);
+  if (t.matches("[data-clip-toggle]")) {
+    try {
+      await api("PATCH", `/v1/tenants/${t.dataset.id}/clips/${t.dataset.cid}`, { enabled: t.checked });
+      t.closest(".clip").classList.toggle("off", !t.checked);
+      t.closest("label").lastChild.textContent = t.checked ? "Se usa en anuncios" : "No usar";
+    } catch (err) { t.checked = !t.checked; toast(err.message, "bad"); }
+    return;
+  }
+  if (t.matches("input[name=video_mode]")) syncVideoMode(t.form);
+  if (t.matches("form[data-form=new-campaign] select[name=tenant_id]")) renderVideoSource(t.form, t.value);
   if (t.matches("select[name=goal]")) {
     const h = t.closest(".field")?.querySelector("[data-goal-hint]");
     if (h) h.textContent = (GOALS[t.value] || GOALS.clicks)[1];

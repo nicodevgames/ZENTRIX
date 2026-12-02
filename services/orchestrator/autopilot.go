@@ -23,6 +23,7 @@ type AutopilotConfig struct {
 	EveryDays   int      `json:"every_days"` // cada cuántos días se renuevan los creativos
 	Activate    bool     `json:"activate"`   // activar anuncios al publicar
 	Goal        string   `json:"goal"`       // clicks | leads | registrations | purchases
+	VideoMode   string   `json:"video_mode"` // ai | mix (usar la biblioteca del cliente)
 }
 
 func (a *AutopilotConfig) Validate() error {
@@ -60,6 +61,9 @@ func (a *AutopilotConfig) Validate() error {
 		a.EveryDays = 7
 	}
 	a.Goal = goalOr(a.Goal)
+	if a.VideoMode != "mix" {
+		a.VideoMode = "ai"
+	}
 	for i := range a.Countries {
 		a.Countries[i] = strings.ToUpper(strings.TrimSpace(a.Countries[i]))
 	}
@@ -181,7 +185,7 @@ func (a *Autopilot) handle(ctx context.Context, tenantID, tenantName string, cfg
 		TenantID: tenantID, Name: fmt.Sprintf("Autopiloto · %s", time.Now().Format("2006-01-02")), Brief: brief,
 		Countries: cfg.Countries, Platforms: cfg.Platforms, Language: cfg.Language, LandingURL: cfg.LandingURL,
 		DailyBudgetCents: int64(cfg.DailyBudget*100 + 0.5), Currency: cfg.Currency, Variants: cfg.Variants, AgeMin: 18,
-		AutoPublish: true, ActivateOnPublish: cfg.Activate, Goal: cfg.Goal,
+		AutoPublish: true, ActivateOnPublish: cfg.Activate, Goal: cfg.Goal, CreativeMode: cfg.VideoMode,
 	}
 	if err := a.store.CreateCampaign(ctx, camp); err != nil {
 		return err

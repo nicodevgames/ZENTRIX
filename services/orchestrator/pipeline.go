@@ -169,17 +169,28 @@ func (p *Pipeline) produce(ctx context.Context, c *Campaign) error {
 	if insights != nil && len(insights.Winners)+len(insights.Losers) > 0 {
 		p.store.LogEvent(ctx, c.ID, "learning_applied", map[string]int{"winners": len(insights.Winners), "losers": len(insights.Losers)})
 	}
+	src, err := p.creativeSources(ctx, c)
+	if err != nil {
+		return err
+	}
+	variants := c.Variants
+	if src.mode == "own" {
+		variants = len(src.own)
+	}
 	var scripts ScriptsResponse
 	err = p.svc.post(ctx, p.svc.CreativeAI+"/v1/scripts", 10*time.Minute, ScriptsRequest{
-		Kind: tenant.Kind, Brand: tenant.Brand, Brief: c.Brief, Language: c.Language, Countries: c.Countries, Variants: c.Variants,
+		Kind: tenant.Kind, Brand: tenant.Brand, Brief: c.Brief, Language: c.Language, Countries: c.Countries, Variants: variants,
 		AgeMin: ageMin, RequiredDisclaimers: pre.RequiredDisclaimers, LandingURL: c.LandingURL, AnthropicAPIKey: claudeKey,
-		Goal: goalOr(c.Goal), Insights: insights,
+		Goal: goalOr(c.Goal), Insights: insights, Mode: src.mode, Library: src.libraryInfo(), OwnVideos: src.ownInfo(),
 	}, &scripts)
 	if err != nil {
 		return fmt.Errorf("creative-ai: %w", err)
 	}
 	if len(scripts.Variants) == 0 {
 		return errors.New("creative-ai no devolvió variantes")
+	}
+	if src.mode == "own" && len(scripts.Variants) > len(src.own) {
+		scripts.Variants = scripts.Variants[:len(src.own)]
 	}
 	p.store.LogEvent(ctx, c.ID, "scripts_generated", map[string]int{"variants": len(scripts.Variants)})
 
@@ -210,6 +221,7 @@ func (p *Pipeline) produce(ctx context.Context, c *Campaign) error {
 			}
 			s = revised
 		}
+		s = src.attach(s, i)
 		scriptJSON, _ := json.Marshal(s)
 		resJSON, _ := json.Marshal(res)
 		cr := &Creative{CampaignID: c.ID, Variant: i, Script: scriptJSON, Compliance: resJSON, Approved: res.Approved}
@@ -243,11 +255,21 @@ func (p *Pipeline) produce(ctx context.Context, c *Campaign) error {
 			if d == "" {
 				d = disclaimer
 			}
-			if err := p.svc.post(ctx, p.svc.VideoRenderer+"/v1/render", 15*time.Minute, RenderRequest{
-				JobID: fmt.Sprintf("%s/v%d", c.ID, a.creative.Variant), Script: a.script, Brand: tenant.Brand,
-				Formats: p.formats, AgeBadge: ageBadge(tenant.Kind, ageMin), Disclaimer: d, Language: c.Language,
-				TTS: tts, PexelsKey: integ.PexelsKey, PixabayKey: integ.PixabayKey,
-			}, &rr); err != nil {
+			jobID := fmt.Sprintf("%s/v%d", c.ID, a.creative.Variant)
+			var err error
+			if own := src.ownByID[a.script.SourceAsset]; own != nil {
+				// Video propio: se adapta a cada formato conservando imagen y audio originales.
+				err = p.svc.post(ctx, p.svc.VideoRenderer+"/v1/render-own", 30*time.Minute, RenderOwnRequest{
+					JobID: jobID, Path: own.Path, Formats: p.formats, AgeBadge: ageBadge(tenant.Kind, ageMin), Disclaimer: ownDisclaimer(tenant.Kind, d),
+				}, &rr)
+			} else {
+				err = p.svc.post(ctx, p.svc.VideoRenderer+"/v1/render", 15*time.Minute, RenderRequest{
+					JobID: jobID, Script: a.script, Brand: tenant.Brand,
+					Formats: p.formats, AgeBadge: ageBadge(tenant.Kind, ageMin), Disclaimer: d, Language: c.Language,
+					TTS: tts, PexelsKey: integ.PexelsKey, PixabayKey: integ.PixabayKey,
+				}, &rr)
+			}
+			if err != nil {
 				errs <- fmt.Errorf("render v%d: %w", a.creative.Variant, err)
 				return
 			}
@@ -291,7 +313,7 @@ func (p *Pipeline) publish(ctx context.Context, c *Campaign) error {
 	}
 	var pcs []PublishCreative
 	for _, cr := range creatives {
-		if !cr.Approved {
+		if !cr.Approved || cr.Excluded {
 			continue
 		}
 		var s Script
@@ -435,4 +457,112 @@ func (p *Pipeline) insights(ctx context.Context, c *Campaign) *Insights {
 		}
 	}
 	return in
+}
+
+// ---------- origen de los videos: IA, biblioteca propia o videos propios ----------
+
+type creativeSources struct {
+	mode     string
+	clips    []LibraryClip
+	clipByID map[string]*LibraryClip
+	own      []*LibraryAsset
+	ownByID  map[string]*LibraryAsset
+}
+
+const maxLibraryClips = 80
+
+func (p *Pipeline) creativeSources(ctx context.Context, c *Campaign) (*creativeSources, error) {
+	src := &creativeSources{mode: modeOr(c.CreativeMode), clipByID: map[string]*LibraryClip{}, ownByID: map[string]*LibraryAsset{}}
+	switch src.mode {
+	case "mix":
+		clips, err := p.store.Clips(ctx, c.TenantID, true)
+		if err != nil {
+			return nil, err
+		}
+		if len(clips) == 0 {
+			// Sin biblioteca: se hace como siempre, sin bloquear la campaña.
+			p.store.LogEvent(ctx, c.ID, "library_empty", nil)
+			src.mode = "ai"
+			return src, nil
+		}
+		if len(clips) > maxLibraryClips {
+			clips = clips[:maxLibraryClips]
+		}
+		src.clips = clips
+		for i := range src.clips {
+			src.clipByID[src.clips[i].ID] = &src.clips[i]
+		}
+		p.store.LogEvent(ctx, c.ID, "library_used", map[string]int{"clips": len(clips)})
+	case "own":
+		for _, id := range c.OwnAssets {
+			a, err := p.store.GetAsset(ctx, id)
+			if err != nil || a.TenantID != c.TenantID {
+				return nil, fmt.Errorf("el video %s no existe en la biblioteca del cliente", id)
+			}
+			if a.Status != "ready" {
+				return nil, fmt.Errorf("el video %q todavía no está listo (estado: %s)", a.Filename, a.Status)
+			}
+			src.own = append(src.own, a)
+			src.ownByID[a.ID] = a
+		}
+		if len(src.own) == 0 {
+			return nil, errors.New("elige al menos un video propio para esta campaña")
+		}
+	}
+	return src, nil
+}
+
+func (s *creativeSources) libraryInfo() []LibraryClipInfo {
+	out := make([]LibraryClipInfo, 0, len(s.clips))
+	for _, c := range s.clips {
+		out = append(out, LibraryClipInfo{ID: c.ID, Description: c.Description, Tags: c.Tags, DurationS: c.DurationS, Orientation: orientation(c.Width, c.Height)})
+	}
+	return out
+}
+
+func (s *creativeSources) ownInfo() []OwnVideoInfo {
+	out := make([]OwnVideoInfo, 0, len(s.own))
+	for _, a := range s.own {
+		out = append(out, OwnVideoInfo{ID: a.ID, Name: a.Filename, Description: a.Summary, DurationS: a.DurationS})
+	}
+	return out
+}
+
+// attach vincula la variante i con su origen: el video propio (modo own) o los clips
+// elegidos por la IA (modo mix). Si la IA no eligió ningún clip válido, se reparten en rotación.
+func (s *creativeSources) attach(sc Script, i int) Script {
+	switch s.mode {
+	case "own":
+		if i < len(s.own) {
+			sc.SourceAsset = s.own[i].ID
+		}
+		sc.Scenes = nil
+	case "mix":
+		used := 0
+		for j := range sc.Scenes {
+			sc.Scenes[j].Clip = nil
+			if c := s.clipByID[sc.Scenes[j].ClipID]; c != nil {
+				sc.Scenes[j].Clip = &ClipRef{Path: c.Path, StartS: c.StartS, DurationS: c.DurationS}
+				used++
+			} else {
+				sc.Scenes[j].ClipID = ""
+			}
+		}
+		if used == 0 && len(s.clips) > 0 {
+			for j := range sc.Scenes {
+				c := s.clips[(i*len(sc.Scenes)+j)%len(s.clips)]
+				sc.Scenes[j].ClipID = c.ID
+				sc.Scenes[j].Clip = &ClipRef{Path: c.Path, StartS: c.StartS, DurationS: c.DurationS}
+			}
+		}
+	}
+	return sc
+}
+
+// En videos propios B2B no se agrega franja legal; en casino sí (es obligatoria).
+func ownDisclaimer(kind, d string) string {
+	if kind == "b2b" {
+		return ""
+	}
+	return d
 }

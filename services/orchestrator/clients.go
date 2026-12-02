@@ -73,10 +73,19 @@ func truncate(s string, n int) string {
 // ---------- contratos ----------
 
 type Scene struct {
-	Text       string  `json:"text"`
-	Visual     string  `json:"visual"`
-	StockQuery string  `json:"stock_query,omitempty"` // palabras clave en inglés para buscar clips de stock
-	DurationS  float64 `json:"duration_s"`
+	Text       string   `json:"text"`
+	Visual     string   `json:"visual"`
+	StockQuery string   `json:"stock_query,omitempty"` // palabras clave en inglés para buscar clips de stock
+	DurationS  float64  `json:"duration_s"`
+	ClipID     string   `json:"clip_id"`        // clip de la biblioteca elegido por la IA ("" = stock)
+	Clip       *ClipRef `json:"clip,omitempty"` // resuelto por el orquestador para el render
+}
+
+// ClipRef: tramo de un video propio del cliente.
+type ClipRef struct {
+	Path      string  `json:"path"`
+	StartS    float64 `json:"start_s"`
+	DurationS float64 `json:"duration_s"`
 }
 
 // Script es lo que genera creative-ai por cada variante.
@@ -90,6 +99,7 @@ type Script struct {
 	Disclaimer  string   `json:"disclaimer"`
 	Scenes      []Scene  `json:"scenes"`
 	Hashtags    []string `json:"hashtags"`
+	SourceAsset string   `json:"source_asset,omitempty"` // modo "own": video propio que se publica tal cual
 }
 
 type ScriptsRequest struct {
@@ -105,6 +115,24 @@ type ScriptsRequest struct {
 	AnthropicAPIKey     string              `json:"anthropic_api_key,omitempty"`
 	Goal                string              `json:"goal"`
 	Insights            *Insights           `json:"insights,omitempty"`
+	Mode                string              `json:"mode"`                 // ai | mix | own
+	Library             []LibraryClipInfo   `json:"library,omitempty"`    // mix: clips disponibles
+	OwnVideos           []OwnVideoInfo      `json:"own_videos,omitempty"` // own: un anuncio por video
+}
+
+type LibraryClipInfo struct {
+	ID          string   `json:"id"`
+	Description string   `json:"description"`
+	Tags        []string `json:"tags"`
+	DurationS   float64  `json:"duration_s"`
+	Orientation string   `json:"orientation"`
+}
+
+type OwnVideoInfo struct {
+	ID          string  `json:"id"`
+	Name        string  `json:"name"`
+	Description string  `json:"description"`
+	DurationS   float64 `json:"duration_s"`
 }
 
 type ScriptsResponse struct {
@@ -294,4 +322,66 @@ func isSandboxPub(ext json.RawMessage) bool {
 	var m map[string]string
 	json.Unmarshal(ext, &m)
 	return m["_sandbox"] == "1"
+}
+
+// ---------- biblioteca: contratos con video-renderer y creative-ai ----------
+
+type SegmentRequest struct {
+	AssetID  string `json:"asset_id"`
+	TenantID string `json:"tenant_id"`
+	Path     string `json:"path"`
+}
+
+type SegmentClip struct {
+	StartS    float64 `json:"start_s"`
+	DurationS float64 `json:"duration_s"`
+	Thumbnail string  `json:"thumbnail"`
+}
+
+type SegmentResponse struct {
+	DurationS float64       `json:"duration_s"`
+	Width     int           `json:"width"`
+	Height    int           `json:"height"`
+	Thumbnail string        `json:"thumbnail"`
+	Clips     []SegmentClip `json:"clips"`
+}
+
+type DescribeRequest struct {
+	AnthropicAPIKey string            `json:"anthropic_api_key,omitempty"`
+	Filename        string            `json:"filename"`
+	Clips           []DescribeClipReq `json:"clips"`
+}
+
+type DescribeClipReq struct {
+	ID        string `json:"id"`
+	Thumbnail string `json:"thumbnail"`
+}
+
+type DescribeResponse struct {
+	Summary string `json:"summary"`
+	Clips   []struct {
+		ID          string   `json:"id"`
+		Description string   `json:"description"`
+		Tags        []string `json:"tags"`
+	} `json:"clips"`
+}
+
+type RenderOwnRequest struct {
+	JobID      string   `json:"job_id"`
+	Path       string   `json:"path"`
+	Formats    []string `json:"formats"`
+	AgeBadge   string   `json:"age_badge"`
+	Disclaimer string   `json:"disclaimer"`
+}
+
+func orientation(w, h int) string {
+	switch {
+	case w == 0 || h == 0:
+		return "desconocida"
+	case float64(w)/float64(h) > 1.15:
+		return "horizontal"
+	case float64(h)/float64(w) > 1.15:
+		return "vertical"
+	}
+	return "cuadrado"
 }

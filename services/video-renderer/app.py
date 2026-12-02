@@ -41,11 +41,18 @@ IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp"}
 app = FastAPI(title="ZENTRIX video-renderer")
 
 
+class ClipRef(BaseModel):
+    path: str
+    start_s: float = 0
+    duration_s: float = 0
+
+
 class Scene(BaseModel):
     text: str
     visual: str = ""
     stock_query: str = ""
     duration_s: float = 3.0
+    clip: ClipRef | None = None  # tramo de un video propio del cliente (biblioteca)
 
 
 class Script(BaseModel):
@@ -266,9 +273,20 @@ def _render_format(req: RenderRequest, fmt: str, out_dir: Path, tmp: Path, voice
     inputs: list[str] = []
     filters: list[str] = []
     for i, (scene, d) in enumerate(zip(scenes, durations)):
-        # Prioridad del fondo: material de la marca > clip de stock de la escena > degradado.
-        bg = backgrounds[i % len(backgrounds)] if backgrounds else _stock_clip(scene.stock_query, fmt, req.pexels_api_key, f"{req.job_id}|{i}", d, req.pixabay_api_key)
-        if bg:
+        # Prioridad del fondo: clip propio de la biblioteca > material de la marca > stock > degradado.
+        pad = ""
+        own = _library_path(scene.clip.path) if scene.clip else None
+        bg = None
+        if own:
+            clip_len = max(0.5, scene.clip.duration_s or d)
+            inputs += ["-ss", f"{max(0.0, scene.clip.start_s):.3f}", "-t", f"{min(clip_len, d):.3f}", "-i", str(own)]
+            motion = ""
+            pad = f"tpad=stop_mode=clone:stop_duration={d:.3f},"  # si el clip es más corto, congela el último cuadro
+        else:
+            bg = backgrounds[i % len(backgrounds)] if backgrounds else _stock_clip(scene.stock_query, fmt, req.pexels_api_key, f"{req.job_id}|{i}", d, req.pixabay_api_key)
+        if own:
+            pass
+        elif bg:
             if bg.suffix.lower() in IMAGE_EXT:
                 inputs += ["-loop", "1", "-t", f"{d:.3f}", "-i", str(bg)]
                 # zoom lento tipo Ken Burns
@@ -284,7 +302,7 @@ def _render_format(req: RenderRequest, fmt: str, out_dir: Path, tmp: Path, voice
         txt = tmp / f"{fmt}_scene{i}.txt"
         txt.write_text(_wrap(scene.text, W, title_px), encoding="utf-8")
         filters.append(
-            f"[{i}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,{motion}fps={FPS},format=yuv420p,"
+            f"[{i}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,{motion}fps={FPS},{pad}format=yuv420p,"
             f"drawbox=x=0:y=0:w=iw:h=ih:color=black@0.30:t=fill,"
             f"drawtext=fontfile={FONT}:textfile={txt}:fontsize={title_px}:fontcolor=white:line_spacing={title_px // 4}:"
             f"borderw=4:bordercolor=black@0.7:x=(w-text_w)/2:y=(h-text_h)/2:alpha='min(1,t/0.35)',"
@@ -373,4 +391,189 @@ def render(req: RenderRequest):
         voice = _tts(req.script.voiceover, tmp / "voice.mp3", req.tts)
         videos = {fmt: _render_format(req, fmt, out_dir, tmp, voice) for fmt in req.formats}
     log.info("renderizado %s: %s", req.job_id, list(videos))
+    return {"videos": videos}
+
+
+# ---------- biblioteca de video del cliente ----------
+
+LIBRARY_DIR = MEDIA_DIR / "library"
+MAX_CLIPS = 60
+
+
+def _library_path(path: str | None) -> Path | None:
+    """Solo se aceptan videos dentro de MEDIA_DIR/library."""
+    if not path:
+        return None
+    p = Path(path).resolve()
+    if not str(p).startswith(str(LIBRARY_DIR.resolve())) or not p.is_file():
+        log.warning("video de biblioteca ignorado: %s", path)
+        return None
+    return p
+
+
+def _probe(path: Path) -> dict:
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                          "stream=codec_type,width,height:stream_tags=rotate:stream_side_data=rotation:format=duration",
+                          "-of", "json", str(path)], capture_output=True, text=True)
+    try:
+        info = json.loads(out.stdout or "{}")
+    except ValueError:
+        info = {}
+    v = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), None)
+    if not v:
+        raise HTTPException(400, "el archivo no contiene video")
+    w, h = int(v.get("width") or 0), int(v.get("height") or 0)
+    rot = 0
+    try:
+        rot = int(float((v.get("tags") or {}).get("rotate") or 0))
+    except ValueError:
+        pass
+    for sd in v.get("side_data_list") or []:
+        if "rotation" in sd:
+            rot = int(float(sd["rotation"]))
+    if abs(rot) % 180 == 90:  # videos de celular grabados en vertical
+        w, h = h, w
+    has_audio = any(s.get("codec_type") == "audio" for s in info.get("streams", []))
+    return {"width": w, "height": h, "duration": float((info.get("format") or {}).get("duration") or 0), "audio": has_audio}
+
+
+def _scene_cuts(path: Path) -> list[float]:
+    """Detecta cambios de plano (reduciendo la resolución para que sea rápido)."""
+    proc = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-threads", "2", "-i", str(path), "-an",
+                           "-vf", "fps=6,scale=320:-2,select='gt(scene,0.30)',showinfo", "-f", "null", "-"],
+                          capture_output=True, text=True)
+    cuts = []
+    for line in proc.stderr.splitlines():
+        if "showinfo" in line and "pts_time:" in line:
+            try:
+                cuts.append(float(line.split("pts_time:")[1].split()[0]))
+            except (IndexError, ValueError):
+                pass
+    return sorted(set(round(c, 2) for c in cuts))
+
+
+def segment_bounds(duration: float, cuts: list[float], min_len=1.2, max_len=6.0, target=4.0) -> list[tuple[float, float]]:
+    """Convierte cortes de escena en clips de entre ~1,2 y 6 segundos."""
+    pts = [0.0] + [c for c in cuts if 0.3 < c < duration - 0.3] + [duration]
+    segs: list[list[float]] = []
+    for a, b in zip(pts, pts[1:]):
+        if segs and b - a < min_len:
+            segs[-1][1] = b  # plano muy corto: se une al anterior
+        else:
+            segs.append([a, b])
+    if len(segs) > 1 and segs[0][1] - segs[0][0] < min_len:
+        segs[1][0] = segs[0][0]
+        segs.pop(0)
+    out: list[tuple[float, float]] = []
+    for a, b in segs:
+        length = b - a
+        if length > max_len:  # plano largo: se divide en partes iguales
+            parts = max(2, round(length / target))
+            step = length / parts
+            out += [(a + k * step, step) for k in range(parts)]
+        elif length >= 0.8:
+            out.append((a, length))
+    if len(out) > MAX_CLIPS:  # videos muy largos: se toman clips repartidos
+        stride = len(out) / MAX_CLIPS
+        out = [out[int(k * stride)] for k in range(MAX_CLIPS)]
+    return [(round(a, 3), round(d, 3)) for a, d in out]
+
+
+class SegmentRequest(BaseModel):
+    asset_id: str
+    tenant_id: str
+    path: str
+
+
+@app.post("/v1/library/segment")
+def library_segment(req: SegmentRequest):
+    src = _library_path(req.path)
+    if not src:
+        raise HTTPException(400, "video no encontrado en la biblioteca")
+    if not re.fullmatch(r"[0-9a-f-]{36}", req.asset_id) or not re.fullmatch(r"[0-9a-f-]{36}", req.tenant_id):
+        raise HTTPException(400, "identificadores inválidos")
+    info = _probe(src)
+    if info["duration"] < 1:
+        raise HTTPException(400, "el video es demasiado corto")
+    bounds = segment_bounds(info["duration"], _scene_cuts(src))
+    out_dir = LIBRARY_DIR / req.tenant_id / req.asset_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    clips = []
+    for i, (start, dur) in enumerate(bounds):
+        thumb = out_dir / f"c{i}.jpg"
+        _run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{start + dur / 2:.3f}", "-i", str(src),
+              "-frames:v", "1", "-vf", "scale='min(640,iw)':-2", "-q:v", "4", str(thumb)])
+        clips.append({"start_s": start, "duration_s": dur, "thumbnail": str(thumb)})
+    log.info("biblioteca %s: %d clips de %.1fs", req.asset_id, len(clips), info["duration"])
+    return {"duration_s": round(info["duration"], 2), "width": info["width"], "height": info["height"],
+            "thumbnail": clips[0]["thumbnail"] if clips else "", "clips": clips}
+
+
+class RenderOwnRequest(BaseModel):
+    job_id: str
+    path: str
+    formats: list[str] = ["9x16", "1x1", "16x9"]
+    age_badge: str = ""
+    disclaimer: str = ""
+
+
+MAX_OWN_SECONDS = 180
+
+
+@app.post("/v1/render-own")
+def render_own(req: RenderOwnRequest):
+    """Publica un video propio tal cual: lo adapta a cada formato sin recortar lo importante
+    (fondo desenfocado cuando la proporción no coincide) y conserva el audio original."""
+    src = _library_path(req.path)
+    if not src:
+        raise HTTPException(400, "video no encontrado en la biblioteca")
+    unknown = [f for f in req.formats if f not in FORMATS]
+    if unknown:
+        raise HTTPException(400, f"formatos no soportados: {unknown}")
+    info = _probe(src)
+    total = min(info["duration"], MAX_OWN_SECONDS)
+    out_dir = _safe_job_dir(req.job_id)
+    videos = {}
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        for fmt in req.formats:
+            W, H = FORMATS[fmt]
+            base = min(W, H)
+            src_ar = (info["width"] / info["height"]) if info["height"] else W / H
+            if abs(src_ar - W / H) / (W / H) < 0.06:
+                vf = f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1"
+            else:
+                vf = (f"[0:v]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
+                      f"boxblur=30:5,eq=brightness=-0.08[bg];[b]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];"
+                      f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1")
+            over = []
+            small_px, badge_px, bar_h = max(22, int(base * 0.026)), int(base * 0.045), int(H * 0.07)
+            if req.disclaimer.strip():
+                disc = tmp / f"{fmt}_d.txt"
+                disc.write_text(_wrap(req.disclaimer, W, small_px), encoding="utf-8")
+                over.append(f"drawbox=x=0:y=ih-{bar_h}:w=iw:h={bar_h}:color=black@0.6:t=fill,"
+                            f"drawtext=fontfile={FONT_REGULAR}:textfile={disc}:fontsize={small_px}:fontcolor=white:"
+                            f"x=(w-text_w)/2:y=h-{bar_h}+({bar_h}-text_h)/2")
+            if req.age_badge.strip():
+                badge = tmp / f"{fmt}_b.txt"
+                badge.write_text(req.age_badge, encoding="utf-8")
+                over.append(f"drawtext=fontfile={FONT}:textfile={badge}:fontsize={badge_px}:fontcolor=white:box=1:"
+                            f"boxcolor=0xC62828:boxborderw={badge_px // 3}:x=w-text_w-{int(base * 0.05)}:y={int(base * 0.05)}")
+            vf += f",fps={FPS},format=yuv420p" + ("," + ",".join(over) if over else "") + "[v]"
+            audio = ["-map", "0:a:0"] if info["audio"] else ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-map", "1:a"]
+            out = out_dir / f"{fmt}.mp4"
+            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src)]
+            if not info["audio"]:
+                cmd += audio[:4]
+                amap = audio[4:]
+            else:
+                amap = audio
+            _run(cmd + ["-filter_complex", vf, "-map", "[v]", *amap,
+                        "-c:v", "libx264", "-preset", os.getenv("X264_PRESET_OWN", "medium"), "-crf", "19", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-t", f"{total:.3f}", str(out)])
+            thumb = out_dir / f"{fmt}.jpg"
+            _run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{min(1.5, total / 2):.2f}", "-i", str(out),
+                  "-frames:v", "1", "-q:v", "3", str(thumb)])
+            videos[fmt] = {"path": str(out), "thumbnail": str(thumb), "duration_s": round(_duration(out), 2), "width": W, "height": H}
+    log.info("video propio adaptado %s: %s", req.job_id, list(videos))
     return {"videos": videos}
