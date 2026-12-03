@@ -13,8 +13,10 @@ para cada país. Todo se crea en PAUSA salvo `activate=true`.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -155,6 +157,30 @@ def _cid(external_id: str) -> str:
     return external_id.replace("-", "")
 
 
+def _fx_rate(src: str, dst: str) -> float:
+    """Tipo de cambio src→dst (API pública sin clave). Falla con un error claro si no responde."""
+    url = os.getenv("FX_API_URL", "https://open.er-api.com/v6/latest/{src}").format(src=src)
+    try:
+        with urllib.request.urlopen(url, timeout=10) as r:
+            rate = json.load(r)["rates"][dst]
+        return float(rate)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"la cuenta de Google está en {dst} y la campaña en {src}; no pude obtener el tipo de cambio ({e}). Crea la campaña en {dst}.")
+
+
+def _budget_micros(client: GoogleAdsClient, cid: str, cents: int, currency: str, warnings: list[str]) -> int:
+    """Convierte el presupuesto de la campaña a la moneda de la cuenta de Google si son distintas."""
+    src = (currency or "").upper()
+    rows = client.get_service("GoogleAdsService").search(customer_id=cid, query="SELECT customer.currency_code FROM customer LIMIT 1")
+    dst = next(iter(rows)).customer.currency_code.upper()
+    if not src or src == dst:
+        return cents * 10_000
+    amount = cents / 100 * _fx_rate(src, dst)
+    units = max(1, round(amount))  # unidades enteras: válidas para cualquier moneda
+    warnings.append(f"presupuesto convertido: {cents / 100:.2f} {src} ≈ {units:,} {dst} al día (la cuenta de Google está en {dst})")
+    return units * 1_000_000
+
+
 def _media(path: str) -> Path:
     p = Path(path).resolve()
     if not str(p).startswith(str(MEDIA_DIR)) or not p.is_file():
@@ -254,7 +280,7 @@ def publish(req: PublishRequest):
         budget_op = client.get_type("CampaignBudgetOperation")
         b = budget_op.create
         b.name = f"{req.campaign.name} budget {suffix}"
-        b.amount_micros = req.campaign.daily_budget_cents * 10_000
+        b.amount_micros = _budget_micros(client, cid, req.campaign.daily_budget_cents, req.campaign.currency, warnings)
         b.delivery_method = enums.BudgetDeliveryMethodEnum.STANDARD
         b.explicitly_shared = False
         budget_rn = client.get_service("CampaignBudgetService").mutate_campaign_budgets(

@@ -225,6 +225,10 @@ def publish(req: PublishRequest):
 
     objective, opt = _optimization(req.campaign.goal, cfg, warnings)
     try:
+        # El presupuesto se envía en la moneda de la cuenta: si no coincide, mejor parar que gastar de más o de menos.
+        acc_cur = str(account.api_get(fields=["currency"]).get("currency", "")).upper()
+        if acc_cur and req.campaign.currency and acc_cur != req.campaign.currency.upper():
+            raise HTTPException(400, f"la cuenta de Meta está en {acc_cur} y la campaña en {req.campaign.currency.upper()}: crea la campaña en {acc_cur}")
         campaign = account.create_campaign(params={
             "name": req.campaign.name,
             "objective": objective,
