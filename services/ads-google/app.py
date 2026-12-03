@@ -14,6 +14,7 @@ para cada país. Todo se crea en PAUSA salvo `activate=true`.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -31,6 +32,7 @@ from google.api_core import protobuf_helpers
 from google.auth.exceptions import RefreshError
 from google.oauth2.credentials import Credentials as OAuthCredentials
 from googleapiclient.discovery import build
+from PIL import Image, ImageStat
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 from pydantic import BaseModel
@@ -218,6 +220,33 @@ def _register_video(client: GoogleAdsClient, asset_svc, cid: str, vop) -> str:
     raise RuntimeError("unreachable")
 
 
+def _square_logo(path: Path) -> bytes:
+    """Demand Gen exige logo 1:1 (mín. 128 px). Centra el logo de la marca en un lienzo cuadrado
+    de 1200 px con un fondo que contraste (oscuro si el logo es claro y viceversa)."""
+    try:
+        im = Image.open(path)
+        im.load()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"el logo de la marca no es una imagen válida ({e}); súbelo de nuevo en PNG o JPG")
+    im = im.convert("RGBA")
+    bbox = im.getchannel("A").getbbox()
+    if bbox:
+        im = im.crop(bbox)
+    lum = ImageStat.Stat(im.convert("L"), mask=im.getchannel("A")).mean[0] if bbox else 0
+    bg = (10, 10, 18, 255) if lum > 140 else (255, 255, 255, 255)
+    side = 1200
+    inner = int(side * 0.8)
+    im.thumbnail((inner, inner), Image.LANCZOS)
+    if max(im.size) < inner:  # logos pequeños: escalar hacia arriba
+        k = inner / max(im.size)
+        im = im.resize((max(1, int(im.width * k)), max(1, int(im.height * k))), Image.LANCZOS)
+    canvas = Image.new("RGBA", (side, side), bg)
+    canvas.paste(im, ((side - im.width) // 2, (side - im.height) // 2), im)
+    buf = io.BytesIO()
+    canvas.convert("RGB").save(buf, "PNG", optimize=True)
+    return buf.getvalue()
+
+
 def _media(path: str) -> Path:
     p = Path(path).resolve()
     if not str(p).startswith(str(MEDIA_DIR)) or not p.is_file():
@@ -376,7 +405,7 @@ def publish(req: PublishRequest):
         op = client.get_type("AssetOperation")
         op.create.name = f"{req.campaign.name} logo {suffix}"
         op.create.type_ = enums.AssetTypeEnum.IMAGE
-        op.create.image_asset.data = _media(logo_path).read_bytes()
+        op.create.image_asset.data = _square_logo(_media(logo_path))
         logo_rn = asset_svc.mutate_assets(customer_id=cid, operations=[op]).results[0].resource_name
 
         # Presupuesto diario (micros = centavos × 10.000).
