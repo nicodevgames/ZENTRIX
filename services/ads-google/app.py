@@ -41,7 +41,6 @@ DEMAND_GEN_MIN_USD = int(os.getenv("DEMAND_GEN_MIN_USD", "5"))
 MEDIA_DIR = Path(os.getenv("MEDIA_DIR", "/data")).resolve()
 VIDEO_PREFERENCE = ["16x9", "9x16", "1x1"]  # YouTube: horizontal primero, luego Shorts
 LANGUAGE_CONSTANTS = {"es": "1003", "en": "1000", "pt": "1014", "fr": "1002", "it": "1004", "de": "1001"}
-AGE_RANGES = ["AGE_RANGE_18_24", "AGE_RANGE_25_34", "AGE_RANGE_35_44", "AGE_RANGE_45_54", "AGE_RANGE_55_64", "AGE_RANGE_65_UP"]
 
 app = FastAPI(title="ZENTRIX ads-google")
 
@@ -185,6 +184,24 @@ def _budget_micros(client: GoogleAdsClient, cid: str, cents: int, currency: str,
     if micros < min_micros:
         raise HTTPException(400, f"Google exige un presupuesto mínimo de {DEMAND_GEN_MIN_USD} USD al día (o su equivalente en {dst}) para campañas de video Demand Gen: sube el presupuesto diario")
     return micros
+
+
+AGE_BUCKETS = [18, 25, 35, 45, 55, 65]
+
+
+def _age_audience(client: GoogleAdsClient, cid: str, age_min: int, name: str) -> str:
+    """Crea una audiencia solo de edad (desde el tramo de Google que cubre age_min, sin edad desconocida)."""
+    lo = next((b for b in AGE_BUCKETS if b >= age_min), 65)
+    op = client.get_type("AudienceOperation")
+    a = op.create
+    a.name = f"{name} {lo}+"[:255]
+    dim = client.get_type("AudienceDimension")
+    seg = client.get_type("AgeSegment")
+    seg.min_age = lo  # sin max_age = hasta 65+
+    dim.age.age_ranges.append(seg)
+    dim.age.include_undetermined = False
+    a.dimensions.append(dim)
+    return client.get_service("AudienceService").mutate_audiences(customer_id=cid, operations=[op]).results[0].resource_name
 
 
 def _media(path: str) -> Path:
@@ -334,18 +351,12 @@ def publish(req: PublishRequest):
             crit_ops.append(o)
         else:
             warnings.append(f"idioma {req.campaign.language} sin mapeo; sin segmentación por idioma")
-        excluded = ["AGE_RANGE_UNDETERMINED"]
-        if req.campaign.age_min > 18:
-            # Los rangos de Google empiezan en 18-24: para 19+/21+ se excluye el rango completo.
-            excluded.append("AGE_RANGE_18_24")
-        if req.campaign.age_min > 24:
-            excluded += [r for r in AGE_RANGES[1:] if int(r.split("_")[2]) < req.campaign.age_min]
-        for r in excluded:
-            o = client.get_type("AdGroupCriterionOperation")
-            o.create.ad_group = ag_rn
-            o.create.negative = True
-            o.create.age_range.type_ = getattr(enums.AgeRangeTypeEnum, r)
-            crit_ops.append(o)
+        # Edad: Demand Gen agrupa las audiencias, así que la edad va en un recurso Audience
+        # (no como criterios age_range sueltos, que la API rechaza). Edad desconocida excluida.
+        o = client.get_type("AdGroupCriterionOperation")
+        o.create.ad_group = ag_rn
+        o.create.audience.audience = _age_audience(client, cid, req.campaign.age_min, f"{req.campaign.name} {suffix}")
+        crit_ops.append(o)
         client.get_service("AdGroupCriterionService").mutate_ad_group_criteria(customer_id=cid, operations=crit_ops)
 
         # Un anuncio de video responsivo por variante.
@@ -389,11 +400,25 @@ def publish(req: PublishRequest):
                 "status": "ACTIVE" if req.campaign.activate else "PAUSED",
             })
     except GoogleAdsException as e:
+        _remove_partial(client, cid, locals().get("camp_rn"))
         raise _ads_error(e)
     except HttpError as e:
+        _remove_partial(client, cid, locals().get("camp_rn"))
         raise HTTPException(502, f"YouTube upload: {e}")
 
     return {"campaign_external_ids": {"campaign": camp_rn, "ad_group": ag_rn, "budget": budget_rn}, "ads": ads, "warnings": warnings}
+
+
+def _remove_partial(client: GoogleAdsClient, cid: str, camp_rn: str | None) -> None:
+    """Si la publicación falla a medias, borra la campaña creada para no dejar restos en la cuenta."""
+    if not camp_rn:
+        return
+    try:
+        op = client.get_type("CampaignOperation")
+        op.remove = camp_rn
+        client.get_service("CampaignService").mutate_campaigns(customer_id=cid, operations=[op])
+    except Exception as e:  # noqa: BLE001
+        log.warning("no pude borrar la campaña parcial %s: %s", camp_rn, e)
 
 
 DATE_RANGES = {"last_7d": "LAST_7_DAYS", "last_14d": "LAST_14_DAYS", "last_30d": "LAST_30_DAYS", "today": "TODAY", "yesterday": "YESTERDAY"}
