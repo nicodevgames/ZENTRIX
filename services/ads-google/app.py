@@ -13,9 +13,11 @@ para cada país. Todo se crea en PAUSA salvo `activate=true`.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import time
 import urllib.request
 import uuid
 from pathlib import Path
@@ -204,6 +206,18 @@ def _age_audience(client: GoogleAdsClient, cid: str, age_min: int, name: str) ->
     return client.get_service("AudienceService").mutate_audiences(customer_id=cid, operations=[op]).results[0].resource_name
 
 
+def _register_video(client: GoogleAdsClient, asset_svc, cid: str, vop) -> str:
+    """Registra el video en Google Ads; YouTube a veces tarda unos minutos más en exponerlo."""
+    for attempt in range(8):
+        try:
+            return asset_svc.mutate_assets(customer_id=cid, operations=[vop]).results[0].resource_name
+        except GoogleAdsException as e:
+            if "VIDEO_NOT_FOUND" not in str(e) or attempt == 7:
+                raise
+            time.sleep(30)
+    raise RuntimeError("unreachable")
+
+
 def _media(path: str) -> Path:
     p = Path(path).resolve()
     if not str(p).startswith(str(MEDIA_DIR)) or not p.is_file():
@@ -217,19 +231,65 @@ def _ads_error(e: GoogleAdsException) -> HTTPException:
     return HTTPException(502, f"Google Ads API (request_id={e.request_id}): {'; '.join(msgs)}")
 
 
-def _upload_youtube(creds: Credentials, path: Path, title: str) -> str:
+def _youtube(creds: Credentials):
     oauth = OAuthCredentials(
         None, refresh_token=creds.refresh_token, client_id=creds.client_id,
         client_secret=creds.client_secret, token_uri="https://oauth2.googleapis.com/token",
     )
-    yt = build("youtube", "v3", credentials=oauth, cache_discovery=False)
+    return build("youtube", "v3", credentials=oauth, cache_discovery=False)
+
+
+YT_CACHE = MEDIA_DIR / "youtube_uploads.json"
+
+
+def _yt_cache_key(creds: Credentials, path: Path) -> str:
+    st = path.stat()
+    owner = hashlib.sha256(f"{creds.client_id}|{creds.refresh_token}".encode()).hexdigest()[:16]
+    return f"{owner}|{path}|{st.st_size}|{int(st.st_mtime)}"
+
+
+def _upload_youtube(yt, creds: Credentials, path: Path, title: str) -> str:
+    """Sube el video como "no listado". Si ese mismo archivo ya se subió con esta cuenta, lo reutiliza
+    (así un reintento no duplica videos en el canal)."""
+    try:
+        cache = json.loads(YT_CACHE.read_text()) if YT_CACHE.is_file() else {}
+    except (OSError, ValueError):
+        cache = {}
+    key = _yt_cache_key(creds, path)
+    if key in cache:
+        return cache[key]
     body = {
         "snippet": {"title": title[:100], "description": "", "categoryId": "22"},
         "status": {"privacyStatus": "unlisted", "selfDeclaredMadeForKids": False},
     }
     media = MediaFileUpload(str(path), mimetype="video/mp4", chunksize=-1, resumable=True)
-    resp = yt.videos().insert(part="snippet,status", body=body, media_body=media).execute()
-    return resp["id"]
+    vid = yt.videos().insert(part="snippet,status", body=body, media_body=media).execute()["id"]
+    cache[key] = vid
+    try:
+        YT_CACHE.write_text(json.dumps(cache))
+    except OSError as e:
+        log.warning("no pude guardar la caché de YouTube: %s", e)
+    return vid
+
+
+def _wait_youtube(yt, ids: list[str], timeout: int = 900) -> None:
+    """Google Ads solo acepta el video cuando YouTube terminó de procesarlo."""
+    pending, deadline = set(ids), time.monotonic() + timeout
+    while pending:
+        items = yt.videos().list(part="status", id=",".join(sorted(pending))).execute().get("items", [])
+        for it in items:
+            st = it.get("status", {})
+            state = st.get("uploadStatus")
+            if state == "processed":
+                pending.discard(it["id"])
+            elif state in ("failed", "rejected", "deleted"):
+                why = st.get("failureReason") or st.get("rejectionReason") or ""
+                raise HTTPException(502, f"YouTube no aceptó el video {it['id']} ({state} {why}). Revisa el canal en studio.youtube.com")
+        if not pending:
+            return
+        if time.monotonic() > deadline:
+            raise HTTPException(504, "YouTube sigue procesando los videos; reintenta en unos minutos (no se duplicarán)")
+        time.sleep(15)
 
 
 def _geo_targets(client: GoogleAdsClient, customer_id: str, countries: list[str], cfg: dict) -> list[str]:
@@ -292,6 +352,16 @@ def publish(req: PublishRequest):
 
     try:
         budget_micros = _budget_micros(client, cid, req.campaign.daily_budget_cents, req.campaign.currency, warnings)
+
+        # Videos primero: se suben a YouTube y se espera a que terminen de procesarse antes de crear
+        # la campaña, para no dejar campañas a medias si YouTube falla o tarda.
+        yt = _youtube(req.credentials)
+        yt_ids: dict[str, str] = {}
+        for cr in req.creatives:
+            fmt = next((f for f in VIDEO_PREFERENCE if f in cr.videos), None)
+            if fmt:
+                yt_ids[cr.creative_id] = _upload_youtube(yt, req.credentials, _media(cr.videos[fmt].path), f"{req.campaign.name} {cr.headline}")
+        _wait_youtube(yt, list(set(yt_ids.values())))
         # Assets comunes: logo.
         asset_svc = client.get_service("AssetService")
         op = client.get_type("AssetOperation")
@@ -363,17 +433,16 @@ def publish(req: PublishRequest):
         ads = []
         ad_svc = client.get_service("AdGroupAdService")
         for cr in req.creatives:
-            fmt = next((f for f in VIDEO_PREFERENCE if f in cr.videos), None)
-            if not fmt:
+            yt_id = yt_ids.get(cr.creative_id)
+            if not yt_id:
                 warnings.append(f"{cr.creative_id}: sin video")
                 continue
-            yt_id = _upload_youtube(req.credentials, _media(cr.videos[fmt].path), f"{req.campaign.name} {cr.headline}")
 
             vop = client.get_type("AssetOperation")
             vop.create.name = f"{req.campaign.name} {cr.creative_id[:8]} {suffix}"
             vop.create.type_ = enums.AssetTypeEnum.YOUTUBE_VIDEO
             vop.create.youtube_video_asset.youtube_video_id = yt_id
-            video_rn = asset_svc.mutate_assets(customer_id=cid, operations=[vop]).results[0].resource_name
+            video_rn = _register_video(client, asset_svc, cid, vop)
 
             aop = client.get_type("AdGroupAdOperation")
             aga = aop.create
