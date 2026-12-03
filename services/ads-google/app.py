@@ -208,11 +208,11 @@ def _age_audience(client: GoogleAdsClient, cid: str, age_min: int, name: str) ->
 
 def _register_video(client: GoogleAdsClient, asset_svc, cid: str, vop) -> str:
     """Registra el video en Google Ads; YouTube a veces tarda unos minutos más en exponerlo."""
-    for attempt in range(8):
+    for attempt in range(16):
         try:
             return asset_svc.mutate_assets(customer_id=cid, operations=[vop]).results[0].resource_name
         except GoogleAdsException as e:
-            if "VIDEO_NOT_FOUND" not in str(e) or attempt == 7:
+            if "VIDEO_NOT_FOUND" not in str(e) or attempt == 15:
                 raise
             time.sleep(30)
     raise RuntimeError("unreachable")
@@ -276,7 +276,16 @@ def _wait_youtube(yt, ids: list[str], timeout: int = 900) -> None:
     """Google Ads solo acepta el video cuando YouTube terminó de procesarlo."""
     pending, deadline = set(ids), time.monotonic() + timeout
     while pending:
-        items = yt.videos().list(part="status", id=",".join(sorted(pending))).execute().get("items", [])
+        try:
+            items = yt.videos().list(part="status", id=",".join(sorted(pending))).execute().get("items", [])
+        except HttpError as e:
+            if e.resp.status != 403:
+                raise
+            # El refresh token solo tiene el permiso youtube.upload (no puede consultar el estado):
+            # esperamos un rato fijo y el registro en Google Ads reintenta si aún no está listo.
+            log.warning("sin permiso para consultar el estado en YouTube; espera fija de 120 s")
+            time.sleep(120)
+            return
         for it in items:
             st = it.get("status", {})
             state = st.get("uploadStatus")
