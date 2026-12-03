@@ -307,6 +307,10 @@ func (p *Pipeline) produce(ctx context.Context, c *Campaign) error {
 		c.Status = "publishing"
 		return p.publish(ctx, c)
 	}
+	if c.Source == "social" {
+		// Tanda para redes sociales: no se publica como anuncio; la toma el programador de redes.
+		return p.store.SetCampaignStatus(ctx, c.ID, "ready", "")
+	}
 	return p.store.SetCampaignStatus(ctx, c.ID, "review", "")
 }
 

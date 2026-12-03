@@ -66,6 +66,7 @@ const P = {
   spark: '<path d="M12 3l1.9 5.8L20 11l-6.1 2.1L12 19l-1.9-5.9L4 11l6.1-2.2Z"/><path d="M19 3v4M21 5h-4"/>',
   shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
   film: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18M3 7.5h4M3 12h18M3 16.5h4M17 3v18M17 7.5h4M17 16.5h4"/>',
+  share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/>',
   send: '<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>',
   globe: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>',
   target: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>',
@@ -156,6 +157,7 @@ const STATUS = {
   live: ["Publicada", "ok", "Anuncios creados en las plataformas"],
   rejected: ["Bloqueada", "bad", "No pasó la revisión"],
   failed: ["Error", "bad", "Algo falló"],
+  ready: ["Lista para redes", "ok", "Videos listos para publicar en redes sociales"],
 };
 const IN_PROGRESS = new Set(["queued", "generating", "rendering", "approved", "publishing"]);
 const pill = (status) => {
@@ -232,6 +234,7 @@ const NAV = [
   ["#/campanas", "mega", "Campañas"],
   ["#/clientes", "building", "Clientes"],
   ["#/piloto", "zap", "Piloto automático"],
+  ["#/redes", "share", "Redes sociales"],
   ["#/ajustes", "gear", "Ajustes"],
   ["#/guia", "book", "Guía"],
 ];
@@ -310,6 +313,8 @@ const ROUTES = [
   [/^#\/clientes$/, viewClients],
   [/^#\/clientes\/([\w-]+)(?:\/(\w+))?$/, viewClient],
   [/^#\/piloto$/, viewAutopilot],
+  [/^#\/redes$/, viewSocial],
+  [/^#\/redes\/([\w-]+)$/, viewSocialClient],
   [/^#\/ajustes$/, viewSettings],
   [/^#\/guia$/, viewGuide],
 ];
@@ -355,8 +360,8 @@ async function viewDashboard() {
   ];
   const done = steps.filter((s) => s[0]).length;
   const ctr = o.impressions ? o.clicks / o.impressions : 0;
-  const order = ["live", "review", "generating", "rendering", "queued", "approved", "publishing", "rejected", "failed"];
-  const colors = { live: "var(--ok)", review: "var(--warn)", generating: "var(--info)", rendering: "var(--violet)", queued: "var(--muted)", approved: "var(--info)", publishing: "var(--gold)", rejected: "var(--bad)", failed: "#be123c" };
+  const order = ["live", "ready", "review", "generating", "rendering", "queued", "approved", "publishing", "rejected", "failed"];
+  const colors = { ready: "var(--violet)", live: "var(--ok)", review: "var(--warn)", generating: "var(--info)", rendering: "var(--violet)", queued: "var(--muted)", approved: "var(--info)", publishing: "var(--gold)", rejected: "var(--bad)", failed: "#be123c" };
   const total = Object.values(o.by_status).reduce((a, b) => a + b, 0);
 
   setContent(html`
@@ -486,6 +491,7 @@ const EVENTS = {
   autopilot_created: ["Creada por el piloto automático", "zap", "gold", (d) => (d.avoid_angles ? `Evitando ${d.avoid_angles} ángulos ya usados` : "")],
   autopilot_retired: ["Retirada por el piloto automático", "zap", "", () => "Reemplazada por una campaña más nueva"],
   retried: ["Reintentada", "refresh", ""],
+  social_batch: ["Tanda para redes sociales", "share", "gold", (d) => `${d.variants} videos nuevos para publicar en redes${d.manual ? " (pedida a mano)" : ""}`],
   learning_applied: ["La IA usó lo aprendido", "trend", "gold", (d) => `${d.winners} ángulos ganadores a evolucionar · ${d.losers} perdedores descartados`],
   autopilot_fatigue: ["Creativos agotados", "refresh", "gold", () => "El piloto lanzará creativos nuevos antes de lo previsto"],
   library_used: ["Usó tu biblioteca de video", "film", "gold", (d) => `${d.clips} clips tuyos disponibles para las escenas`],
@@ -507,6 +513,7 @@ function stage(c, events) {
     case "review": return { cur: 2 };
     case "approved": case "publishing": return { cur: 3 };
     case "live": return { cur: 5 };
+    case "ready": return { cur: 2 };
     default: return { cur: reached, fail: true };
   }
 }
@@ -558,6 +565,7 @@ async function viewCampaign(id, quiet) {
 
     ${c.status === "rejected" ? html`<div class="banner bad" style="margin-bottom:18px">${ic("shield")}<div class="grow"><b>La campaña fue bloqueada antes de publicar</b>${c.error}${t.kind !== "b2b" ? html`<div class="small" style="margin-top:6px">Revisa las <a href="#/clientes/${c.tenant_id}/licencias" style="text-decoration:underline">licencias</a> y las <a href="#/clientes/${c.tenant_id}/cuentas" style="text-decoration:underline">cuentas certificadas</a> del cliente, o si es un proveedor de herramientas, cámbialo a tipo B2B.</div>` : ""}</div></div>` : ""}
     ${c.status === "failed" ? html`<div class="banner bad" style="margin-bottom:18px">${ic("alert")}<div class="grow"><b>Algo falló</b>${c.error}</div>${c.error.includes("clave") || c.error.includes("Claude") ? html`<a class="btn sm" href="#/ajustes">Revisar clave</a>` : ""}</div>` : ""}
+    ${c.status === "ready" ? html`<div class="banner info" style="margin-bottom:18px">${ic("share")}<div class="grow"><b>Videos para redes sociales</b>Esta tanda no es un anuncio: ZENTRIX publica estos videos solo en tus redes, en los horarios de <a href="#/redes/${c.tenant_id}" style="text-decoration:underline">Redes sociales</a>.</div></div>` : ""}
     ${c.status === "live" && c.error ? html`<div class="banner warn" style="margin-bottom:18px">${ic("alert")}<div class="grow"><b>Publicada con avisos</b>${c.error}</div></div>` : ""}
     ${c.status === "review" ? html`<div class="banner info" style="margin-bottom:18px">${ic("eye")}<div class="grow"><b>Lista para revisar</b>Mira los videos de cada variante. Si te gustan, apruébala y se publicará en ${c.platforms.map((p) => (p === "meta" ? "Meta" : "Google")).join(" y ")}.</div></div>` : ""}
     ${c.status === "live" && pubs.length && activeAds === 0 ? html`<div class="banner info" style="margin-bottom:18px">${ic("pause")}<div class="grow"><b>Los anuncios están en pausa</b>Ya están creados en las plataformas. Actívalos cuando quieras empezar a invertir.</div></div>` : ""}
@@ -575,7 +583,7 @@ async function viewCampaign(id, quiet) {
         <div class="card-body">
           <dl class="kv">
             <dt>Cliente</dt><dd><a href="#/clientes/${c.tenant_id}" style="font-weight:600">${t.name}</a> ${kindPill(t.kind)}</dd>
-            <dt>Origen</dt><dd>${d.source === "autopilot" ? html`<span class="pill gold">${ic("zap")} Piloto automático</span>` : "Manual"}</dd>
+            <dt>Origen</dt><dd>${d.source === "autopilot" ? html`<span class="pill gold">${ic("zap")} Piloto automático</span>` : d.source === "social" ? html`<span class="pill violet">${ic("share")} Redes sociales</span>` : "Manual"}</dd>
             <dt>Modo</dt><dd>${mode}</dd>
             <dt>Objetivo</dt><dd>${(GOALS[c.goal] || GOALS.clicks)[0]}</dd>
             <dt>Plataformas</dt><dd>${platTags(c.platforms)}</dd>
@@ -1115,6 +1123,127 @@ async function viewAutopilot() {
     </div>`);
 }
 
+// ───────────────────────── vista: redes sociales ─────────────────────────
+const NET_IC = { youtube: "play", instagram: "image", facebook: "users", tiktok: "music", linkedin: "brief" };
+const TIMEZONES = [["America/Bogota", "Colombia / Perú / Ecuador"], ["America/Mexico_City", "México"], ["America/Lima", "Lima"], ["America/Santiago", "Chile"], ["America/Argentina/Buenos_Aires", "Argentina"], ["America/New_York", "Nueva York"], ["Europe/Madrid", "España"]];
+const whenFmt = (d) => new Date(d).toLocaleString("es", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+const POST_ST = { published: ["Publicado", "ok"], publishing: ["Publicando…", "info"], failed: ["Error", "bad"] };
+
+async function viewSocial() {
+  setPage({ title: "Redes sociales" });
+  setContent(skeleton());
+  const { tenants } = await GET("/v1/social");
+  if (tenants.length === 1) { history.replaceState(null, "", `#/redes/${tenants[0].id}`); return viewSocialClient(tenants[0].id); }
+  setContent(html`
+    <div class="auto-hero" style="margin-bottom:22px">
+      <h2>Tus redes, en automático</h2>
+      <p>ZENTRIX publica solo los videos verticales de tus campañas en las redes de cada cliente, como máximo 2 al día, y crea videos nuevos cuando se acaban.</p>
+    </div>
+    <div class="card" style="overflow:hidden">
+      <div class="card-head"><h3>Clientes</h3></div>
+      ${tenants.length ? tenants.map((t) => html`
+        <a class="list-item" href="#/redes/${t.id}">
+          ${avatar(t)}
+          <div style="flex:1;min-width:0"><div class="row" style="gap:8px"><b>${t.name}</b>${kindPill(t.kind)}</div><div class="small muted">${t.published} publicado(s)${t.last_published_at ? ` · último ${ago(t.last_published_at)}` : ""}</div></div>
+          ${t.enabled ? html`<span class="pill ok live"><span class="dot"></span>Automático</span>` : html`<span class="pill">Apagado</span>`}
+          ${ic("chev")}
+        </a>`) : html`<div class="empty"><div class="e-ic">${ic("share")}</div><h3>Primero crea un cliente</h3><button class="btn primary" data-act="new-client">${ic("plus")} Nuevo cliente</button></div>`}
+    </div>`);
+}
+
+async function viewSocialClient(id, quiet) {
+  if (!quiet) { setPage({ title: "Redes sociales", crumbs: [["#/redes", "Redes sociales"]] }); setContent(skeleton()); }
+  const d = await GET(`/v1/tenants/${id}/social`);
+  const t = d.tenant, c = d.config;
+  const tzName = (TIMEZONES.find(([z]) => z === c.timezone) || [c.timezone, c.timezone])[1];
+  const readyNets = d.networks.filter((n) => n.ready && n.enabled);
+  const published = d.posts.filter((p) => p.status === "published").length;
+  const publishing = d.posts.some((p) => p.status === "publishing");
+  const tags = c.hashtags || (t.kind === "b2b" ? "#iGaming #casino #casinoonline #emprendimiento" : "#casino #casinoonline");
+  setPage({
+    title: `Redes sociales · ${t.name}`, crumbs: [["#/redes", "Redes sociales"]],
+    actions: html`<button class="btn hide-m" data-act="social-generate" data-id="${id}" data-busy=" Creando…">${ic("spark")} Crear videos nuevos</button>
+      <button class="btn primary" data-act="social-publish" data-id="${id}" data-busy=" Publicando…" ${d.queue.length && d.today < d.max_per_day ? "" : "disabled"}>${ic("send")} Publicar uno ahora</button>`,
+  });
+  setContent(html`
+  <form data-form="social" data-id="${id}" class="stack" style="gap:18px">
+    <div class="auto-hero ${c.enabled ? "on" : ""}">
+      <div class="row" style="justify-content:space-between;align-items:flex-start;gap:20px">
+        <div><h2>${c.enabled ? "Publicando en automático" : "Publicación automática en redes"}</h2>
+        <p>${c.enabled ? `Publica ${c.slots.length === 1 ? "1 video al día" : `hasta ${c.slots.length} videos al día`} (${c.slots.join(" y ")}, hora ${tzName}) en ${readyNets.map((n) => n.name).join(", ") || "—"}. Cada video se publica una sola vez.` : "Enciéndelo y ZENTRIX publica solo los videos verticales de tus campañas en tus redes, máximo 2 al día, con su texto y hashtags."}</p></div>
+        <label class="switch" title="Activar o desactivar"><input type="checkbox" name="enabled" ${c.enabled ? "checked" : ""}><span></span></label>
+      </div>
+      <div class="flow">
+        <div><b>${ic("film")} Toma</b>Los videos 9:16 aprobados</div>
+        <div><b>${ic("wand")} Escribe</b>Título, texto, enlace y hashtags</div>
+        <div><b>${ic("clock")} Programa</b>Mañana y tarde</div>
+        <div><b>${ic("send")} Publica</b>Directo en tus redes</div>
+        <div><b>${ic("spark")} Renueva</b>Crea más cuando se acaban</div>
+      </div>
+    </div>
+
+    <div class="grid g4">
+      <div class="card kpi"><div class="k-label">Hoy</div><div class="k-value">${d.today} / ${d.max_per_day}</div></div>
+      <div class="card kpi"><div class="k-label">Videos en cola</div><div class="k-value">${d.queue.length}${d.queue.length >= 12 ? "+" : ""}</div></div>
+      <div class="card kpi"><div class="k-label">Publicados</div><div class="k-value">${published}</div></div>
+      <div class="card kpi"><div class="k-label">Próxima</div><div class="k-value" style="font-size:18px">${d.queue[0]?.scheduled_for && c.enabled ? whenFmt(d.queue[0].scheduled_for) : "—"}</div></div>
+    </div>
+
+    ${d.generating ? html`<div class="banner info">${raw('<span class="spin" style="width:16px;height:16px;border:2px solid var(--info);border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite;flex:none;margin-top:2px"></span>')}<div class="grow"><b>Creando videos nuevos para redes…</b>Tarda unos 15 a 25 minutos. Esta página se actualiza sola.</div></div>`
+      : !d.queue.length ? html`<div class="banner warn">${ic("film")}<div class="grow"><b>No hay videos pendientes</b>${d.generate_blocked || (c.auto_generate ? "ZENTRIX creará una tanda nueva en los próximos minutos." : "Pulsa «Crear videos nuevos» o activa «Crear videos cuando se acaben».")}</div></div>` : ""}
+
+    <div class="grid g3">
+      <div class="card span2"><div class="card-head"><div><h3>Redes</h3><p>Marca dónde publicar. Las que dicen «Próximamente» se activan cuando la red apruebe el acceso.</p></div></div>
+        <div class="card-body stack" style="gap:10px">
+          ${d.networks.map((n) => html`
+          <label class="row" style="gap:12px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;cursor:${n.ready ? "pointer" : "default"};opacity:${n.ready ? 1 : 0.6}">
+            <input type="checkbox" name="networks" value="${n.id}" ${n.enabled && n.ready ? "checked" : ""} ${n.ready ? "" : "disabled"} style="accent-color:var(--gold);width:16px;height:16px">
+            <span style="color:var(--gold)">${ic(NET_IC[n.id] || "share")}</span>
+            <div style="flex:1;min-width:0"><b style="font-size:13px">${n.name}</b><div class="small muted">${n.ready ? (n.connected ? `Conectada con ${n.account}` : n.note) : n.note}</div></div>
+            ${n.ready ? (n.connected ? html`<span class="pill ok">${ic("check")} Lista</span>` : html`<span class="pill warn">Falta conectar</span>`) : html`<span class="pill">Próximamente</span>`}
+          </label>`)}
+        </div>
+      </div>
+      <div class="card"><div class="card-head"><h3>Horario y texto</h3></div>
+        <div class="card-body stack">
+          <div class="field"><label>Mañana</label><input class="input" type="time" name="slot1" value="${c.slots[0] || "09:00"}"></div>
+          <div class="field"><label>Tarde</label><input class="input" type="time" name="slot2" value="${c.slots[1] || ""}"><span class="hint">Déjalo vacío para publicar solo 1 al día. Máximo 2.</span></div>
+          <div class="field"><label>Zona horaria</label><select class="input" name="timezone">${TIMEZONES.map(([z, l]) => html`<option value="${z}" ${z === c.timezone ? "selected" : ""}>${l}</option>`)}</select></div>
+          <div class="field"><label>Hashtags</label><input class="input" name="hashtags" value="${tags}"><span class="hint">Se suman a los que propone la IA (máx. 8).</span></div>
+          <label class="row" style="justify-content:space-between;cursor:pointer"><span><b style="font-size:13px">Crear videos cuando se acaben</b><div class="small muted">La IA hace una tanda de 4 videos nuevos.</div></span><span class="switch"><input type="checkbox" name="auto_generate" ${c.auto_generate ? "checked" : ""}><span></span></span></label>
+        </div>
+      </div>
+    </div>
+    <div class="row end"><button class="btn primary" type="submit" data-busy=" Guardando…">${ic("check")} Guardar</button></div>
+  </form>
+
+  <div class="card" style="overflow:hidden;margin-top:18px">
+    <div class="card-head"><div><h3>${ic("clock")} Próximas publicaciones</h3><p>En este orden. Pulsa «No publicar» para saltar un video.</p></div></div>
+    ${d.queue.length ? d.queue.map((q) => html`
+      <div class="list-item">
+        ${q.thumbnail ? html`<img src="${mediaURL(q.thumbnail)}" alt="" style="width:40px;height:70px;object-fit:cover;border-radius:8px;flex:none;background:var(--panel-3)">` : html`<div class="avatar">${ic("film")}</div>`}
+        <div style="flex:1;min-width:0"><b>${q.headline || "Video"}</b><div class="small muted">${q.campaign_name}${q.duration_s ? ` · ${Math.round(q.duration_s)} s` : ""}</div></div>
+        <span class="small muted hide-m">${q.scheduled_for && c.enabled ? whenFmt(q.scheduled_for) : "Sin programar"}</span>
+        <a class="btn sm ghost" href="${mediaURL(q.video)}" target="_blank" rel="noopener" title="Ver video">${ic("play")}</a>
+        <button class="btn sm ghost danger" data-act="social-skip" data-id="${id}" data-crid="${q.creative_id}" data-busy=" …">No publicar</button>
+      </div>`) : html`<div class="empty" style="padding:32px"><p>No hay videos en cola.</p></div>`}
+  </div>
+
+  <div class="card" style="overflow:hidden;margin-top:18px">
+    <div class="card-head"><h3>${ic("send")} Historial</h3></div>
+    ${d.posts.length ? d.posts.map((p) => { const [l, k] = POST_ST[p.status] || [p.status, ""]; return html`
+      <div class="list-item">
+        ${p.thumbnail ? html`<img src="${mediaURL(p.thumbnail)}" alt="" style="width:40px;height:70px;object-fit:cover;border-radius:8px;flex:none;background:var(--panel-3)">` : html`<div class="avatar">${ic(NET_IC[p.network] || "share")}</div>`}
+        <div style="flex:1;min-width:0"><b>${p.title}</b>
+          <div class="small muted">${(d.networks.find((n) => n.id === p.network) || {}).name || p.network} · ${whenFmt(p.published_at || p.created_at)}${p.slot.startsWith("manual") ? " · a mano" : ""}</div>
+          ${p.error ? html`<div class="small" style="color:var(--bad);margin-top:2px">${p.error}</div>` : ""}</div>
+        <span class="pill ${k} ${p.status === "publishing" ? "live" : ""}"><span class="dot"></span>${l}</span>
+        ${p.url ? html`<a class="btn sm ghost" href="${p.url}" target="_blank" rel="noopener">${ic("ext")} Ver</a>` : ""}
+      </div>`; }) : html`<div class="empty" style="padding:32px"><p>Todavía no se ha publicado nada.</p></div>`}
+  </div>`);
+  if (publishing || d.generating) poll(() => { if (location.hash === `#/redes/${id}`) viewSocialClient(id, true); }, 15000);
+}
+
 // ───────────────────────── vista: ajustes ─────────────────────────
 async function viewSettings() {
   setPage({ title: "Ajustes" });
@@ -1556,6 +1685,9 @@ function chipsAdd(box, v) {
 const ACT = {
   "logout": () => logout(),
   "reload": () => route(),
+  "social-publish": (el) => busy(el, async () => { await api("POST", `/v1/tenants/${el.dataset.id}/social/publish`, { network: "youtube" }); toast("Publicando en YouTube: tarda unos minutos"); route(); }),
+  "social-generate": (el) => busy(el, async () => { await api("POST", `/v1/tenants/${el.dataset.id}/social/generate`); toast("Creando 4 videos nuevos para redes: tarda unos 15 a 25 minutos"); route(); }),
+  "social-skip": (el) => busy(el, async () => { await api("POST", `/v1/tenants/${el.dataset.id}/social/skip/${el.dataset.crid}`, { skip: true }); toast("Ese video no se publicará en redes"); const y = window.scrollY; await route(); window.scrollTo(0, y); }),
   "close": () => closeOverlay(),
   "new-campaign": (el) => openNewCampaign(el.dataset.tenant),
   "new-client": () => openNewClient(),
@@ -1768,6 +1900,18 @@ const FORMS = {
     const competitors = (fd(form).get("competitors") || "").split("\n").map((x) => x.trim()).filter(Boolean);
     await api("POST", `/v1/tenants/${form.dataset.id}/research`, { competitors });
     toast("Investigación iniciada: tarda unos minutos, puedes seguir usando el panel");
+    const y = window.scrollY; await route(); window.scrollTo(0, y);
+  },
+  async social(form) {
+    const f = fd(form);
+    const cfg = {
+      enabled: f.get("enabled") === "on", networks: f.getAll("networks"), slots: [f.get("slot1"), f.get("slot2")].filter(Boolean),
+      timezone: f.get("timezone"), hashtags: (f.get("hashtags") || "").trim(), auto_generate: f.get("auto_generate") === "on",
+    };
+    if (cfg.enabled && !cfg.networks.length) throw new Error("Elige al menos una red lista para publicar");
+    if (!cfg.slots.length) throw new Error("Elige al menos un horario");
+    await api("PUT", `/v1/tenants/${form.dataset.id}/social`, cfg);
+    toast(cfg.enabled ? "Publicación automática activada" : "Guardado");
     const y = window.scrollY; await route(); window.scrollTo(0, y);
   },
   async autopilot(form) {

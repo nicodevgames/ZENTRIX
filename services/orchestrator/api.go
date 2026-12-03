@@ -28,6 +28,7 @@ type API struct {
 	ctl        *AdsControl
 	strategist *Strategist
 	library    *Library
+	social     *Social
 	health     *HealthMonitor
 	apiKey     string
 	oauthKey   []byte
@@ -81,6 +82,14 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("PATCH /v1/tenants/{id}/clips/{cid}", a.patchClip)
 	mux.HandleFunc("POST /v1/campaigns/{id}/creatives/{crid}/exclude", a.excludeCreative)
 	mux.HandleFunc("GET /v1/tenants/{id}/ad-accounts/{aid}/pixels", a.metaPixels)
+
+	// Redes sociales (publicación orgánica).
+	mux.HandleFunc("GET /v1/social", a.socialOverview)
+	mux.HandleFunc("GET /v1/tenants/{id}/social", a.getSocial)
+	mux.HandleFunc("PUT /v1/tenants/{id}/social", a.putSocial)
+	mux.HandleFunc("POST /v1/tenants/{id}/social/publish", a.socialPublishNow)
+	mux.HandleFunc("POST /v1/tenants/{id}/social/generate", a.socialGenerate)
+	mux.HandleFunc("POST /v1/tenants/{id}/social/skip/{crid}", a.socialSkip)
 
 	mux.HandleFunc("POST /v1/campaigns", a.createCampaign)
 	mux.HandleFunc("GET /v1/campaigns", a.listCampaigns)

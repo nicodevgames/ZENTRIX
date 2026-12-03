@@ -277,19 +277,23 @@ def _yt_cache_key(creds: Credentials, path: Path) -> str:
     return f"{owner}|{path}|{st.st_size}|{int(st.st_mtime)}"
 
 
-def _upload_youtube(yt, creds: Credentials, path: Path, title: str) -> str:
-    """Sube el video como "no listado". Si ese mismo archivo ya se subió con esta cuenta, lo reutiliza
-    (así un reintento no duplica videos en el canal)."""
+def _upload_youtube(yt, creds: Credentials, path: Path, title: str, description: str = "",
+                    tags: list[str] | None = None, privacy: str = "unlisted") -> str:
+    """Sube el video (por defecto "no listado", para anuncios). Si ese mismo archivo ya se subió con esta
+    cuenta y la misma privacidad, lo reutiliza (así un reintento no duplica videos en el canal)."""
     try:
         cache = json.loads(YT_CACHE.read_text()) if YT_CACHE.is_file() else {}
     except (OSError, ValueError):
         cache = {}
-    key = _yt_cache_key(creds, path)
+    key = _yt_cache_key(creds, path) + ("" if privacy == "unlisted" else f"|{privacy}")
     if key in cache:
         return cache[key]
+    snippet = {"title": title[:100], "description": description[:4900], "categoryId": "22"}
+    if tags:
+        snippet["tags"] = [t[:30] for t in tags][:15]
     body = {
-        "snippet": {"title": title[:100], "description": "", "categoryId": "22"},
-        "status": {"privacyStatus": "unlisted", "selfDeclaredMadeForKids": False},
+        "snippet": snippet,
+        "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False},
     }
     media = MediaFileUpload(str(path), mimetype="video/mp4", chunksize=-1, resumable=True)
     vid = yt.videos().insert(part="snippet,status", body=body, media_body=media).execute()["id"]
@@ -366,6 +370,31 @@ def _text(client: GoogleAdsClient, text: str, limit: int):
 
 
 # ---------- endpoints ----------
+
+
+class YouTubePostRequest(BaseModel):
+    credentials: Credentials
+    path: str
+    title: str
+    description: str = ""
+    tags: list[str] = []
+    privacy: str = "public"
+
+
+@app.post("/v1/youtube/post")
+def youtube_post(req: YouTubePostRequest):
+    """Publicación orgánica (YouTube Shorts): sube el video vertical al canal."""
+    if req.privacy not in ("public", "unlisted", "private"):
+        raise HTTPException(400, "privacy debe ser public, unlisted o private")
+    try:
+        yt = _youtube(req.credentials)
+        vid = _upload_youtube(yt, req.credentials, _media(req.path), req.title, req.description, req.tags, req.privacy)
+    except HttpError as e:
+        detail = e.reason if hasattr(e, "reason") else str(e)
+        if e.resp.status == 403 and "quota" in str(e).lower():
+            detail = "se agotó la cuota diaria de la API de YouTube; se reintentará en el siguiente horario"
+        raise HTTPException(502, f"YouTube: {detail}")
+    return {"id": vid, "url": f"https://www.youtube.com/shorts/{vid}"}
 
 
 @app.get("/healthz")
