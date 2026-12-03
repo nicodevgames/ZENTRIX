@@ -37,6 +37,7 @@ log = logging.getLogger("ads-google")
 logging.basicConfig(level=logging.INFO)
 
 API_VERSION = os.getenv("GOOGLE_ADS_API_VERSION", "v26")
+DEMAND_GEN_MIN_USD = int(os.getenv("DEMAND_GEN_MIN_USD", "5"))
 MEDIA_DIR = Path(os.getenv("MEDIA_DIR", "/data")).resolve()
 VIDEO_PREFERENCE = ["16x9", "9x16", "1x1"]  # YouTube: horizontal primero, luego Shorts
 LANGUAGE_CONSTANTS = {"es": "1003", "en": "1000", "pt": "1014", "fr": "1002", "it": "1004", "de": "1001"}
@@ -174,11 +175,16 @@ def _budget_micros(client: GoogleAdsClient, cid: str, cents: int, currency: str,
     rows = client.get_service("GoogleAdsService").search(customer_id=cid, query="SELECT customer.currency_code FROM customer LIMIT 1")
     dst = next(iter(rows)).customer.currency_code.upper()
     if not src or src == dst:
-        return cents * 10_000
-    amount = cents / 100 * _fx_rate(src, dst)
-    units = max(1, round(amount))  # unidades enteras: válidas para cualquier moneda
-    warnings.append(f"presupuesto convertido: {cents / 100:.2f} {src} ≈ {units:,} {dst} al día (la cuenta de Google está en {dst})")
-    return units * 1_000_000
+        micros = cents * 10_000
+    else:
+        units = max(1, round(cents / 100 * _fx_rate(src, dst)))  # unidades enteras: válidas para cualquier moneda
+        warnings.append(f"presupuesto convertido: {cents / 100:.2f} {src} ≈ {units:,} {dst} al día (la cuenta de Google está en {dst})")
+        micros = units * 1_000_000
+    # Demand Gen exige al menos 5 USD/día (o su equivalente). Mejor avisar antes de crear nada.
+    min_micros = DEMAND_GEN_MIN_USD * 1_000_000 if dst == "USD" else round(DEMAND_GEN_MIN_USD * _fx_rate("USD", dst)) * 1_000_000
+    if micros < min_micros:
+        raise HTTPException(400, f"Google exige un presupuesto mínimo de {DEMAND_GEN_MIN_USD} USD al día (o su equivalente en {dst}) para campañas de video Demand Gen: sube el presupuesto diario")
+    return micros
 
 
 def _media(path: str) -> Path:
@@ -268,6 +274,7 @@ def publish(req: PublishRequest):
     warnings: list[str] = []
 
     try:
+        budget_micros = _budget_micros(client, cid, req.campaign.daily_budget_cents, req.campaign.currency, warnings)
         # Assets comunes: logo.
         asset_svc = client.get_service("AssetService")
         op = client.get_type("AssetOperation")
@@ -280,7 +287,7 @@ def publish(req: PublishRequest):
         budget_op = client.get_type("CampaignBudgetOperation")
         b = budget_op.create
         b.name = f"{req.campaign.name} budget {suffix}"
-        b.amount_micros = _budget_micros(client, cid, req.campaign.daily_budget_cents, req.campaign.currency, warnings)
+        b.amount_micros = budget_micros
         b.delivery_method = enums.BudgetDeliveryMethodEnum.STANDARD
         b.explicitly_shared = False
         budget_rn = client.get_service("CampaignBudgetService").mutate_campaign_budgets(

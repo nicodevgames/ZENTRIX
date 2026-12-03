@@ -197,10 +197,21 @@ def _cta(text: str, cfg: dict) -> str:
     return "LEARN_MORE"
 
 
+# Subcódigos frecuentes con una explicación en lenguaje llano.
+META_HINTS = {
+    2859015: "Meta bloqueó temporalmente esta acción en la cuenta publicitaria. Espera 24-48 h sin reintentar y revisa avisos en business.facebook.com/business-support-home",
+}
+
+
 def _fb_error(e: FacebookRequestError) -> HTTPException:
     msg = e.api_error_message() or str(e)
-    log.error("Meta API: %s (code=%s subcode=%s)", msg, e.api_error_code(), e.api_error_subcode())
-    return HTTPException(502, f"Meta API: {msg} (code={e.api_error_code()}, subcode={e.api_error_subcode()})")
+    body = e.body() if isinstance(e.body(), dict) else {}
+    err = body.get("error", {}) if isinstance(body, dict) else {}
+    user = " ".join(x for x in (err.get("error_user_title"), err.get("error_user_msg")) if x)
+    log.error("Meta API: %s | %s (code=%s subcode=%s)", msg, user, e.api_error_code(), e.api_error_subcode())
+    hint = META_HINTS.get(e.api_error_subcode() or 0)
+    detail = f"Meta API: {msg}" + (f" — {user}" if user else "") + f" (code={e.api_error_code()}, subcode={e.api_error_subcode()})"
+    return HTTPException(502, f"{hint}. {detail}" if hint else detail)
 
 
 # ---------- endpoints ----------
