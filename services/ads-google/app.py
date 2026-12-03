@@ -63,7 +63,9 @@ async def _unexpected(_req, exc: Exception):
 
 
 class Credentials(BaseModel):
-    developer_token: str
+    # Desde sept. 2026 Google retiró el developer token: el acceso va por el proyecto de Cloud
+    # del Client ID. Se acepta vacío; si llega, Google lo ignora.
+    developer_token: str = ""
     client_id: str
     client_secret: str
     refresh_token: str            # con scopes adwords + youtube.upload

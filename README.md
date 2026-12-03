@@ -153,7 +153,7 @@ Los assets de marca (logo, fondos, música) van en el volumen `media`, bajo `/da
 - `config`: `{page_id, instagram_user_id?, region_keys?: {"CA-ON": "<key>"}, cta_type?, conversion_action_types?}`.
 
 **Google**
-- `credentials`: `{developer_token, client_id, client_secret, refresh_token, login_customer_id?}`. El refresh token necesita los scopes `adwords` y `youtube.upload`.
+- `credentials`: `{client_id, client_secret, refresh_token, login_customer_id?, developer_token?}` (el developer token es opcional: Google lo retiró en 2026 y el acceso depende del nivel del proyecto de Cloud). El refresh token necesita los scopes `adwords` y `youtube.upload`.
 - `config`: `{business_name, logo_path, bidding?: "maximize_clicks"|"maximize_conversions", geo_target_constants?: {"CA-ON": "<id>"}}`.
 
 ## Compliance

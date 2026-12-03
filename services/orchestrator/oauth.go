@@ -44,7 +44,8 @@ type Integrations struct {
 
 func (i Integrations) MetaReady() bool { return i.MetaAppID != "" && i.MetaAppSecret != "" }
 func (i Integrations) GoogleReady() bool {
-	return i.GoogleClientID != "" && i.GoogleClientSecret != "" && i.GoogleDeveloperToken != ""
+	// El developer token ya no es obligatorio (Google lo retiró en 2026; el acceso va por el proyecto de Cloud).
+	return i.GoogleClientID != "" && i.GoogleClientSecret != ""
 }
 
 var (

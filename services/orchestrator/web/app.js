@@ -852,7 +852,7 @@ function openAccountForm(platform, acct) {
           <div class="field"><label>ID de MCC <span class="muted">(opcional)</span></label><input class="input" name="login_customer_id" placeholder="${acct ? saved : "Si gestionas desde un MCC"}"></div>
         </div>
         <div class="grid g2">
-          <div class="field"><label>Developer token</label><input class="input" name="developer_token" type="password" autocomplete="off" placeholder="${acct ? saved : ""}" ${req}></div>
+          <div class="field"><label>Developer token <span class="muted">(opcional, Google lo retiró)</span></label><input class="input" name="developer_token" type="password" autocomplete="off" placeholder="${acct ? saved : "Déjalo vacío"}"></div>
           <div class="field"><label>Client ID (OAuth)</label><input class="input" name="client_id" autocomplete="off" placeholder="${acct ? saved : "…apps.googleusercontent.com"}" ${req}></div>
           <div class="field"><label>Client secret</label><input class="input" name="client_secret" type="password" autocomplete="off" placeholder="${acct ? saved : ""}" ${req}></div>
           <div class="field"><label>Refresh token</label><input class="input" name="refresh_token" type="password" autocomplete="off" placeholder="${acct ? saved : "Con permisos adwords + youtube.upload"}" ${req}></div>
@@ -1247,7 +1247,7 @@ async function viewGuide() {
             <li>En <b>APIs y servicios</b> habilita <b>Google Ads API</b> y <b>YouTube Data API v3</b>.</li>
             <li>Configura la <b>Pantalla de consentimiento</b> (tipo Externo) y publícala.</li>
             <li>En <b>Credenciales → Crear → ID de cliente de OAuth → Aplicación web</b>, pega la <b>URL de redirección</b> de Ajustes. Copia el Client ID y el Client secret.</li>
-            <li>En tu cuenta de administrador de Google Ads (MCC): <b>Herramientas → Centro de API</b>, solicita el <b>Developer token</b> y pégalo en Ajustes.</li>
+            <li>En Google Cloud, en tu proyecto: <b>APIs y servicios → Google Ads API → Niveles de acceso</b>. Con el nivel <b>Explorador</b> ya puedes publicar; para más volumen solicita el <b>Básico</b>. (Google retiró el developer token en 2026: ya no hace falta).</li>
           </ol>
         </div>
       </div>
@@ -1516,7 +1516,7 @@ function integrationsCard(integ) {
           <div class="row"><div class="logo google" style="width:28px;height:28px;border-radius:8px;display:grid;place-items:center">${googleG}</div><b>Google</b>${integ.google.ready ? html`<span class="pill ok">${ic("check")} Listo</span>` : ""}</div>
           <div class="field"><label>Client ID</label><input class="input" name="google_client_id" value="${integ.google.client_id}" placeholder="…apps.googleusercontent.com"></div>
           <div class="field"><label>Client secret</label><input class="input" name="google_client_secret" type="password" autocomplete="off" placeholder="${integ.google.client_secret ? integ.google.client_secret + " (guardado)" : ""}"></div>
-          <div class="field"><label>Developer token de Google Ads</label><input class="input" name="google_developer_token" type="password" autocomplete="off" placeholder="${integ.google.developer_token ? integ.google.developer_token + " (guardado)" : ""}"></div>
+          <div class="field"><label>Developer token de Google Ads <span class="muted">(opcional, Google lo retiró)</span></label><input class="input" name="google_developer_token" type="password" autocomplete="off" placeholder="${integ.google.developer_token ? integ.google.developer_token + " (guardado)" : ""}"></div>
           <div class="field"><label>URL de redirección <span class="muted">(pégala en Google Cloud)</span></label>${uri(integ.google.redirect_uri)}</div>
         </div>
       </div>
@@ -1719,15 +1719,16 @@ const FORMS = {
       if (token) body.credentials = { access_token: token };
     } else {
       const t = S.client.tenant;
-      const creds = ["developer_token", "client_id", "client_secret", "refresh_token"].map((k) => [k, f.get(k).trim()]);
+      const creds = ["client_id", "client_secret", "refresh_token"].map((k) => [k, f.get(k).trim()]);
       const filled = creds.filter(([, v]) => v).length;
-      if (filled && filled < 4) throw new Error("Completa las 4 credenciales de Google (o deja las 4 vacías para conservar las guardadas)");
+      if (filled && filled < 3) throw new Error("Completa Client ID, Client secret y Refresh token (o déjalos vacíos para conservar los guardados)");
+      if (f.get("developer_token").trim()) creds.push(["developer_token", f.get("developer_token").trim()]);
       body = {
         external_id: f.get("external_id").trim(),
         config: { ...((prev && prev.config) || {}), business_name: f.get("business_name").trim(), ...(t.brand.logo_path ? { logo_path: "/data/assets/" + t.brand.logo_path } : {}) },
         certified_countries: certified,
       };
-      if (filled === 4) {
+      if (filled === 3) {
         body.credentials = Object.fromEntries(creds);
         const mcc = f.get("login_customer_id").trim();
         if (mcc) body.credentials.login_customer_id = mcc;
