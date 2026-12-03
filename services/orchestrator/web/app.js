@@ -67,6 +67,10 @@ const P = {
   shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
   film: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18M3 7.5h4M3 12h18M3 16.5h4M17 3v18M17 7.5h4M17 16.5h4"/>',
   send: '<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>',
+  globe: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>',
+  target: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>',
+  search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+  users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>',
   trend: '<path d="M22 7 13.5 15.5 8.5 10.5 2 17"/><path d="M16 7h6v6"/>',
   key: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/>',
   upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/>',
@@ -485,6 +489,11 @@ const EVENTS = {
   learning_applied: ["La IA usó lo aprendido", "trend", "gold", (d) => `${d.winners} ángulos ganadores a evolucionar · ${d.losers} perdedores descartados`],
   autopilot_fatigue: ["Creativos agotados", "refresh", "gold", () => "El piloto lanzará creativos nuevos antes de lo previsto"],
   library_used: ["Usó tu biblioteca de video", "film", "gold", (d) => `${d.clips} clips tuyos disponibles para las escenas`],
+  strategist_markets: ["Estratega: países ajustados", "target", "gold", (d) => `Quitó ${(d.removed || []).join(", ")} · sigue en ${(d.kept || []).join(", ")}${d.reasons ? " · " + Object.entries(d.reasons).map(([k, v]) => `${k}: ${v}`).join("; ") : ""}`],
+  strategist_budget: ["Estratega: presupuesto ajustado", "dollar", "gold", (d) => `${d.from} → ${d.to} ${d.currency || ""} al día · ${d.reason || ""}`],
+  remarketing_created: ["Remarketing creado", "users", "ok", (d) => d.parent ? `Para quien ya vio «${d.parent}» · públicos: ${(d.audiences || []).join(", ")}` : `Públicos: ${(d.audiences || []).join(", ")} · ${d.daily_budget} al día${(d.warnings || []).length ? " · " + d.warnings.join("; ") : ""}`],
+  remarketing_failed: ["Remarketing pendiente", "users", "", (d) => `No se pudieron crear los públicos: ${(d.detail || []).join("; ")}. Se reintenta en 24 h.`],
+  remarketing_paused: ["Remarketing pausado", "pause", "", (d) => d.motivo || ""],
   library_empty: ["Biblioteca vacía", "film", "", () => "No había clips listos: se usó la IA con stock"],
 };
 
@@ -661,7 +670,7 @@ async function viewClients() {
   if (location.hash.includes("?nuevo")) openNewClient();
 }
 
-const CLIENT_TABS = [["marca", "palette", "Marca"], ["biblioteca", "film", "Biblioteca de video"], ["cuentas", "link", "Cuentas"], ["licencias", "license", "Licencias"], ["piloto", "zap", "Piloto automático"], ["rendimiento", "trend", "Rendimiento"], ["campanas", "mega", "Campañas"]];
+const CLIENT_TABS = [["marca", "palette", "Marca"], ["biblioteca", "film", "Biblioteca de video"], ["cuentas", "link", "Cuentas"], ["licencias", "license", "Licencias"], ["piloto", "zap", "Piloto automático"], ["estrategia", "target", "Estrategia"], ["rendimiento", "trend", "Rendimiento"], ["campanas", "mega", "Campañas"]];
 async function viewClient(id, tab = "marca") {
   setPage({ title: "Cliente", crumbs: [["#/clientes", "Clientes"]] });
   setContent(skeleton());
@@ -678,6 +687,7 @@ async function viewClient(id, tab = "marca") {
   else if (tab === "licencias") body = clientLicenses(d);
   else if (tab === "piloto") body = clientAutopilot(d);
   else if (tab === "rendimiento") body = await clientPerformance(d);
+  else if (tab === "estrategia") body = await clientStrategy(d);
   else if (tab === "biblioteca") body = await clientLibrary(d);
   else body = await clientCampaigns(d);
   setContent(html`
@@ -933,6 +943,114 @@ function clientAutopilot(d) {
     </div>
     <div class="row end"><button class="btn primary" type="submit" data-busy=" Guardando…">${ic("check")} Guardar piloto automático</button></div>
   </form>`;
+}
+
+// ───────────────────────── cliente: estrategia ─────────────────────────
+const DIM_LABEL = { country: ["Países", "globe", "País"], age: ["Edades", "users", "Edad"], placement: ["Ubicaciones", "eye", "Ubicación"] };
+const PRIORITY = { alta: "ok", media: "gold", baja: "" };
+const prettyPlacement = (k) => k.split(" · ").map((x) => ({ facebook: "Facebook", instagram: "Instagram", audience_network: "Audience Network", messenger: "Messenger", threads: "Threads", feed: "Feed", instagram_reels: "Reels", facebook_reels: "Reels", reels: "Reels", instagram_stories: "Stories", facebook_stories: "Stories", story: "Stories", video_feeds: "Videos", instream_video: "In-stream", marketplace: "Marketplace", instagram_explore: "Explorar", search: "Búsqueda", an_classic: "Clásico", classic: "Clásico", rewarded_video: "Video con recompensa" }[x] || x.replace(/_/g, " "))).join(" · ");
+
+function marketTable(dim, list, kind) {
+  if (!list || !list.length) return "";
+  const withRes = list.filter((r) => r.results > 0 && r.spend >= 1);
+  const best = withRes.length ? withRes.reduce((a, b) => (b.cpr < a.cpr ? b : a)) : null;
+  const worst = list.filter((r) => r.spend >= 5).reduce((a, b) => (!a || (b.results === 0 ? Infinity : b.cpr) > (a.results === 0 ? Infinity : a.cpr) ? b : a), null);
+  const [title, icon, one] = DIM_LABEL[dim] || [dim, "eye", dim];
+  const label = (k) => (dim === "placement" ? prettyPlacement(k) : k);
+  return html`<div class="card" style="overflow:hidden"><div class="card-head"><div><h3>${ic(icon)} ${title}</h3><p>Últimos 7 días · costo por ${kind === "conversiones" ? "conversión" : "clic"}</p></div></div>
+    <table class="table"><thead><tr><th>${one}</th><th class="num">Gasto</th><th class="num">${kind === "conversiones" ? "Conv." : "Clics"}</th><th class="num">Costo/res.</th><th class="num hide-m">CTR</th></tr></thead><tbody>
+    ${list.slice(0, 12).map((r) => html`<tr style="cursor:default"><td class="t-main">${label(r.key)} ${best && r.key === best.key ? html`<span class="pill ok">Mejor</span>` : worst && r.key === worst.key && list.length > 1 ? html`<span class="pill bad">Peor</span>` : ""}</td>
+      <td class="num">${r.spend.toFixed(2)}</td><td class="num">${num(r.results)}</td><td class="num">${r.results ? r.cpr.toFixed(2) : "—"}</td><td class="num hide-m">${pct(r.clicks, r.impressions)}</td></tr>`)}
+    </tbody></table></div>`;
+}
+
+function researchView(res) {
+  if (!res || !res.result) return "";
+  const r = res.result;
+  return html`
+    <div class="banner info">${ic("search")}<div class="grow"><b>Resumen</b>${r.summary}<div class="small muted" style="margin-top:6px">Investigación del ${new Date(res.created_at).toLocaleString("es")}. La IA usa estos ángulos como inspiración en las próximas campañas de este cliente.</div></div></div>
+    ${(r.angles || []).length ? html`<div><h3 style="margin:6px 0 10px">${ic("spark")} Ángulos recomendados</h3><div class="grid g3">${r.angles.map((a) => html`<div class="card"><div class="card-body stack" style="gap:6px">
+      <b>${a.angle}</b><div class="small"><span class="muted">Gancho:</span> «${a.hook}»</div><div class="small"><span class="muted">Titular:</span> ${a.headline}</div><div class="small muted">${a.why}</div></div></div>`)}</div></div>` : ""}
+    ${(r.competitors || []).length ? html`<div class="card" style="overflow:hidden"><div class="card-head"><div><h3>${ic("building")} Competencia</h3><p>Lo que hacen y dónde fallan: ahí entra tu marca.</p></div></div>
+      <table class="table"><thead><tr><th>Empresa</th><th class="hide-m">Posicionamiento y ofertas</th><th>Debilidades</th></tr></thead><tbody>
+      ${r.competitors.map((c) => html`<tr style="cursor:default"><td><div class="t-main">${c.name}</div>${c.url ? html`<a class="t-sub" href="${c.url}" target="_blank" rel="noopener">${c.url.replace(/^https?:\/\//, "").slice(0, 40)}</a>` : ""}</td>
+        <td class="hide-m small">${c.positioning}${(c.offers || []).length ? html`<div class="muted">${c.offers.join(" · ")}</div>` : ""}</td><td class="small">${(c.weaknesses || []).join(" · ")}</td></tr>`)}
+      </tbody></table></div>` : ""}
+    <div class="grid g2">
+      ${(r.markets || []).length ? html`<div class="card"><div class="card-head"><h3>${ic("globe")} Mercados recomendados</h3></div><div class="card-body stack" style="gap:10px">
+        ${r.markets.map((m) => html`<div class="row" style="gap:10px;align-items:flex-start"><span class="pill ${PRIORITY[m.priority] || ""}" style="min-width:64px;justify-content:center">${m.country}</span><div class="small grow"><b style="display:inline">${m.priority}</b> · ${m.reason}</div></div>`)}</div></div>` : ""}
+      <div class="card"><div class="card-head"><h3>${ic("users")} Cliente ideal</h3></div><div class="card-body stack" style="gap:8px">
+        ${(r.audience || []).map((a) => html`<div class="small">• ${a}</div>`)}
+        ${(r.avoid || []).length ? html`<div class="small" style="margin-top:8px"><b>Evitar:</b> ${r.avoid.join(" · ")}</div>` : ""}</div></div>
+    </div>
+    ${(r.sources || []).length ? html`<details class="small muted"><summary style="cursor:pointer">Fuentes consultadas (${r.sources.length})</summary><div class="stack" style="gap:4px;margin-top:8px">${r.sources.slice(0, 30).map((u) => html`<a href="${u}" target="_blank" rel="noopener" style="word-break:break-all">${u}</a>`)}</div></details>` : ""}`;
+}
+
+async function clientStrategy(d) {
+  const t = d.tenant;
+  const r = await GET(`/v1/tenants/${t.id}/strategy`);
+  const c = r.config;
+  const res = r.research;
+  const running = res && res.status === "running";
+  const shown = res && res.status === "ready" ? res : r.research_ready;
+  const dims = (r.market && r.market.by_dimension) || {};
+  const hasMarket = Object.keys(dims).length > 0;
+  const decisions = r.decisions || [];
+  if (running) poll(() => { if (location.hash.includes("/estrategia")) route(); }, 20000);
+  return html`
+  <div class="auto-hero on" style="margin-bottom:18px">
+    <h2>Estratega de mercado</h2>
+    <p>Cada 6 horas revisa tus campañas publicadas en Meta: mide qué países, edades y ubicaciones traen resultados, quita los mercados que gastan sin rendir, ajusta el presupuesto según tu objetivo y lanza remarketing a quien ya vio tus videos. Además investiga a la competencia para que la IA escriba mejores anuncios.</p>
+    <div class="flow">
+      <div><b>${ic("search")} Investiga</b>Competencia y mercados</div>
+      <div><b>${ic("target")} Mide</b>País, edad y ubicación</div>
+      <div><b>${ic("globe")} Concentra</b>Quita lo que pierde</div>
+      <div><b>${ic("dollar")} Escala</b>Más a lo que gana</div>
+      <div><b>${ic("users")} Remarketing</b>Cierra a los interesados</div>
+    </div>
+  </div>
+
+  <div class="stack" style="gap:18px">
+    <div class="card"><div class="card-head"><div><h3>${ic("search")} Investigación de competencia</h3><p>La IA busca en internet a tu competencia, sus ofertas y debilidades, y te propone ángulos y mercados. Tarda entre 3 y 8 minutos.</p></div></div>
+      <div class="card-body">
+        <form data-form="research" data-id="${t.id}" class="stack">
+          <div class="field"><label>Competidores que conoces (opcional, uno por línea: nombre o web)</label><textarea class="input" name="competitors" rows="3" placeholder="Ej.:\nhttps://competidor1.com\nCompetidor 2">${(c.competitors || []).join("\n")}</textarea><span class="hint">Si lo dejas vacío, la IA los encuentra sola.</span></div>
+          <div class="row" style="gap:10px">${running ? html`<span class="pill gold live"><span class="dot"></span>Investigando… ${ago(res.created_at)}</span>` : html`<button class="btn primary" type="submit" data-busy=" Iniciando…">${ic("search")} ${shown ? "Investigar de nuevo" : "Investigar ahora"}</button>`}
+            ${res && res.status === "failed" ? html`<span class="small" style="color:var(--bad)">La última investigación falló: ${res.error}</span>` : ""}</div>
+        </form>
+      </div>
+    </div>
+    ${shown ? researchView(shown) : ""}
+
+    <div class="row" style="justify-content:space-between;align-items:flex-end;margin-top:6px"><div><h3 style="margin:0">${ic("target")} Rendimiento por mercado</h3><div class="small muted">Suma de las campañas de los últimos 30 días.</div></div>
+      <button class="btn sm" data-act="strategy-run" data-id="${t.id}" data-busy=" Revisando…">${ic("refresh")} Revisar ahora</button></div>
+    ${hasMarket ? html`<div class="grid g2">${marketTable("country", dims.country, r.market.result_kind)}${marketTable("age", dims.age, r.market.result_kind)}</div>${marketTable("placement", dims.placement, r.market.result_kind)}` :
+      html`<div class="card"><div class="empty"><div class="e-ic">${ic("target")}</div><h3>Todavía no hay datos de mercado</h3><p>Aparecen cuando una campaña de Meta lleva unas horas publicada y activa. Pulsa «Revisar ahora» para traerlos sin esperar.</p></div></div>`}
+
+    <form data-form="strategy" data-id="${t.id}" class="card">
+      <div class="card-head"><div><h3>${ic("zap")} Qué puede hacer solo</h3><p>Tú decides hasta dónde llega. Todo queda registrado abajo y en cada campaña.</p></div></div>
+      <div class="card-body stack" style="gap:16px">
+        <label class="row" style="justify-content:space-between;cursor:pointer;gap:16px;flex-wrap:nowrap"><span style="flex:1"><b style="font-size:13px">Quitar países que no rinden</b><div class="small muted">Si un país ya gastó lo suficiente y no trae resultados, o cuesta más del doble que el mejor, lo saca de la campaña. Nunca deja la campaña sin países.</div></span><span class="switch"><input type="checkbox" name="auto_markets" ${c.auto_markets ? "checked" : ""}><span></span></span></label>
+        <label class="row" style="justify-content:space-between;cursor:pointer;gap:16px;flex-wrap:nowrap"><span style="flex:1"><b style="font-size:13px">Remarketing automático</b><div class="small muted">A los pocos días de publicar, crea una campaña aparte solo para quien vio el 50 % de tus videos o interactuó con tu página o Instagram (y visitó la web, si hay píxel), con mensajes de cierre.</div></span><span class="switch"><input type="checkbox" name="remarketing" ${c.remarketing ? "checked" : ""}><span></span></span></label>
+        <div class="grid g2">
+          <div class="field"><label>Presupuesto del remarketing</label><select class="input" name="remarketing_pct">${[10, 15, 20, 30, 40, 50].map((n) => html`<option value="${n}" ${n === c.remarketing_pct ? "selected" : ""}>${n} % del presupuesto de la campaña</option>`)}</select></div>
+          <div class="field"><label>Crear el remarketing después de</label><select class="input" name="remarketing_after_days">${[2, 3, 5, 7].map((n) => html`<option value="${n}" ${n === c.remarketing_after_days ? "selected" : ""}>${n} días</option>`)}</select></div>
+        </div>
+        <label class="row" style="justify-content:space-between;cursor:pointer;gap:16px;flex-wrap:nowrap"><span style="flex:1"><b style="font-size:13px">Presupuesto automático</b><div class="small muted">Sube un 20 % el presupuesto si el costo por resultado está dentro de tu objetivo y lo baja un 20 % si se pasa. Cambia como mucho cada 3 días y nunca supera tu tope.</div></span><span class="switch"><input type="checkbox" name="auto_budget" ${c.auto_budget ? "checked" : ""}><span></span></span></label>
+        <div class="grid g2">
+          <div class="field"><label>Costo objetivo por resultado</label><input class="input" name="target_cpr" type="number" min="0" step="0.01" value="${c.target_cpr || ""}" placeholder="Ej.: 0.50 por clic o 15 por contacto"><span class="hint">En la moneda de la campaña.</span></div>
+          <div class="field"><label>Presupuesto diario máximo por campaña</label><input class="input" name="max_daily_budget" type="number" min="0" step="0.01" value="${c.max_daily_budget || ""}" placeholder="Ej.: 50"></div>
+        </div>
+        <div class="field"><label>Repetir la investigación de competencia</label><select class="input" name="auto_research_days">${[[0, "Solo cuando la pida"], [7, "Cada semana"], [14, "Cada 2 semanas"], [30, "Cada mes"]].map(([v, l]) => html`<option value="${v}" ${v === c.auto_research_days ? "selected" : ""}>${l}</option>`)}</select></div>
+        <div class="row end"><button class="btn primary" type="submit" data-busy=" Guardando…">${ic("check")} Guardar</button></div>
+      </div>
+    </form>
+
+    <div class="card"><div class="card-head"><div><h3>${ic("clock")} Decisiones tomadas</h3><p>Lo que el Estratega, el optimizador y el piloto hicieron solos en las campañas de este cliente.</p></div></div>
+      ${decisions.length ? html`<div class="card-body stack" style="gap:12px">${decisions.map((e) => { const [l, i, tone, fmt] = EVENTS[e.kind] || [e.kind, "info", ""]; let detail = ""; try { detail = fmt ? fmt(e.data || {}) : ""; } catch {} return html`<div class="row" style="gap:12px;align-items:flex-start"><span class="pill ${tone}" style="flex:none">${ic(i)}</span><div class="grow"><b style="font-size:13px">${l}</b> · <a href="#/campanas/${e.campaign_id}" class="small" style="text-decoration:underline">${e.campaign_name}</a><div class="small muted">${detail}</div></div><span class="small muted" style="flex:none">${ago(e.created_at)}</span></div>`; })}</div>` :
+        html`<div class="card-body"><p class="muted" style="margin:0">Aún no hay decisiones. Aparecerán cuando haya campañas publicadas con datos.</p></div>`}
+    </div>
+  </div>`;
 }
 
 async function clientCampaigns(d) {
@@ -1523,6 +1641,11 @@ const ACT = {
   "add-account": (el) => openAccountForm(el.dataset.platform, null),
   "edit-account": (el) => { const a = S.client.ad_accounts.find((x) => x.id === el.dataset.aid); if (a) openAccountForm(a.platform, a); },
   "default-account": (el) => busy(el, async () => { await api("POST", `/v1/tenants/${el.dataset.id}/ad-accounts/${el.dataset.aid}/default`); toast("Cuenta principal actualizada"); route(); }),
+  "strategy-run": (el) => busy(el, async () => {
+    const r = await api("POST", `/v1/tenants/${el.dataset.id}/strategy/run`);
+    toast(r.problems.length ? `Revisión hecha con avisos: ${r.problems.join("; ")}` : "Revisión hecha: datos de mercado actualizados", r.problems.length ? "bad" : "ok");
+    const y = window.scrollY; await route(); window.scrollTo(0, y);
+  }),
   "check-account": (el) => busy(el, async () => {
     const r = await api("POST", `/v1/tenants/${el.dataset.id}/ad-accounts/${el.dataset.aid}/check`);
     const [l] = HEALTH[r.health] || HEALTH.unknown;
@@ -1627,6 +1750,24 @@ const FORMS = {
     });
     toast("Licencia agregada");
     route();
+  },
+  async strategy(form) {
+    const f = fd(form);
+    const cur = (await GET(`/v1/tenants/${form.dataset.id}/strategy`)).config;
+    const cfg = {
+      ...cur, auto_markets: f.get("auto_markets") === "on", remarketing: f.get("remarketing") === "on", auto_budget: f.get("auto_budget") === "on",
+      remarketing_pct: +f.get("remarketing_pct"), remarketing_after_days: +f.get("remarketing_after_days"),
+      target_cpr: parseFloat(f.get("target_cpr")) || 0, max_daily_budget: parseFloat(f.get("max_daily_budget")) || 0, auto_research_days: +f.get("auto_research_days"),
+    };
+    await api("PUT", `/v1/tenants/${form.dataset.id}/strategy`, cfg);
+    toast("Estrategia guardada");
+    const y = window.scrollY; await route(); window.scrollTo(0, y);
+  },
+  async research(form) {
+    const competitors = (fd(form).get("competitors") || "").split("\n").map((x) => x.trim()).filter(Boolean);
+    await api("POST", `/v1/tenants/${form.dataset.id}/research`, { competitors });
+    toast("Investigación iniciada: tarda unos minutos, puedes seguir usando el panel");
+    const y = window.scrollY; await route(); window.scrollTo(0, y);
   },
   async autopilot(form) {
     const f = fd(form);

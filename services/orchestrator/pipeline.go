@@ -371,8 +371,13 @@ func (p *Pipeline) publish(ctx context.Context, c *Campaign) error {
 			failures = append(failures, platform+": no se pudieron descifrar las credenciales")
 			continue
 		}
+		var aud *CampaignAudience
+		if platform == "meta" && (len(c.Audience.CustomAudiences) > 0 || len(c.Audience.ExcludedAudiences) > 0) {
+			aud = &c.Audience
+		}
 		var out PublishResponse
 		err = p.svc.post(ctx, url+"/v1/publish", 20*time.Minute, PublishRequest{
+			Audience:    aud,
 			Credentials: creds,
 			Account:     AccountRef{ExternalID: acct.ExternalID, Config: acct.Config},
 			Campaign: PublishCampaign{
@@ -448,11 +453,17 @@ func ageBadge(kind string, ageMin int) string {
 
 // insights resume qué ángulos ganaron y perdieron en las campañas anteriores del cliente.
 func (p *Pipeline) insights(ctx context.Context, c *Campaign) *Insights {
+	in := &Insights{Goal: goalOr(c.Goal)}
+	if r, err := p.store.LatestResearch(ctx, c.TenantID, true); err == nil {
+		in.Research = researchBrief(r.Result)
+	}
 	stats, err := p.store.TenantAngleStats(ctx, c.TenantID, p.store.AdsMode(ctx) == "sandbox")
 	if err != nil || len(stats) == 0 {
+		if in.Research != "" {
+			return in
+		}
 		return nil
 	}
-	in := &Insights{Goal: goalOr(c.Goal)}
 	for _, a := range stats {
 		in.Tested = append(in.Tested, a.Angle)
 		switch a.Verdict {

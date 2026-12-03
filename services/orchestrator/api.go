@@ -22,15 +22,16 @@ import (
 var webFS embed.FS
 
 type API struct {
-	store    *Store
-	svc      *Services
-	sealer   *Sealer
-	ctl      *AdsControl
-	library  *Library
-	health   *HealthMonitor
-	apiKey   string
-	oauthKey []byte
-	mediaDir string
+	store      *Store
+	svc        *Services
+	sealer     *Sealer
+	ctl        *AdsControl
+	strategist *Strategist
+	library    *Library
+	health     *HealthMonitor
+	apiKey     string
+	oauthKey   []byte
+	mediaDir   string
 }
 
 func (a *API) Routes() http.Handler {
@@ -68,6 +69,10 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("POST /v1/tenants/{id}/ad-accounts/{aid}/default", a.defaultAdAccount)
 	mux.HandleFunc("POST /v1/tenants/{id}/ad-accounts/{aid}/check", a.checkAdAccount)
 	mux.HandleFunc("PUT /v1/tenants/{id}/autopilot", a.putAutopilot)
+	mux.HandleFunc("GET /v1/tenants/{id}/strategy", a.getStrategy)
+	mux.HandleFunc("PUT /v1/tenants/{id}/strategy", a.putStrategy)
+	mux.HandleFunc("POST /v1/tenants/{id}/strategy/run", a.runStrategy)
+	mux.HandleFunc("POST /v1/tenants/{id}/research", a.startResearch)
 	mux.HandleFunc("POST /v1/tenants/{id}/assets", a.uploadAsset)
 	mux.HandleFunc("GET /v1/tenants/{id}/insights", a.tenantInsights)
 	mux.HandleFunc("GET /v1/tenants/{id}/library", a.listLibrary)

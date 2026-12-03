@@ -34,6 +34,7 @@ def healthz():
 def publish(req: dict):
     status = "ACTIVE" if req["campaign"].get("activate") else "PAUSED"
     camp = f"{PLATFORM}-camp-{uuid.uuid4().hex[:8]}"
+    adset = f"{PLATFORM}-adset-{uuid.uuid4().hex[:8]}"
     ads = []
     for cr in req["creatives"]:
         for v in cr["videos"].values():
@@ -41,8 +42,9 @@ def publish(req: dict):
                 raise HTTPException(400, f"video inexistente: {v['path']}")
         ad_id = f"{PLATFORM}-ad-{uuid.uuid4().hex[:8]}"
         STATE[ad_id] = status
-        ads.append({"creative_id": cr["creative_id"], "external_ids": {"ad_id": ad_id, "campaign_id": camp}, "status": status})
-    return {"campaign_external_ids": {"campaign_id": camp}, "ads": ads, "warnings": ["sandbox: nada se publicó de verdad"]}
+        ads.append({"creative_id": cr["creative_id"], "external_ids": {"ad_id": ad_id, "campaign_id": camp, "adset_id": adset,
+                                                                    "video_id": f"{PLATFORM}-video-{uuid.uuid4().hex[:8]}"}, "status": status})
+    return {"campaign_external_ids": {"campaign_id": camp, "adset_id": adset}, "ads": ads, "warnings": ["sandbox: nada se publicó de verdad"]}
 
 
 @app.post("/v1/insights")
@@ -81,3 +83,41 @@ def account_status(req: dict):
     if "payment" in ext:
         return {"status": "payment", "detail": "saldo sin pagar (simulado)", "name": ext}
     return {"status": "active", "detail": "", "name": ext}
+
+
+def _h(*parts: str) -> int:
+    return int(hashlib.sha256("|".join(parts).encode()).hexdigest(), 16)
+
+
+@app.post("/v1/breakdown")
+def breakdown(req: dict):
+    """Desglose sintético por país, edad y ubicación (determinista por conjunto)."""
+    countries = req.get("countries") or ["MX", "CO", "PE"]
+    keys = {
+        "country": countries,
+        "age": ["18-24", "25-34", "35-44", "45-54", "55-64", "65+"],
+        "placement": ["facebook · feed", "instagram · reels", "instagram · story", "facebook · video_feeds", "audience_network · classic"],
+    }
+    rows = []
+    for sid in req.get("adset_ids", []):
+        for dim, ks in keys.items():
+            for k in ks:
+                h = _h(sid, dim, k)
+                impressions = 800 + h % 9000
+                ctr = 0.002 + (h >> 16) % 25 / 1000
+                rows.append({"dimension": dim, "key": k, "impressions": impressions, "clicks": int(impressions * ctr),
+                             "spend_micros": impressions * (2000 + (h >> 8) % 5000), "conversions": 0.0})
+    return {"rows": rows}
+
+
+@app.post("/v1/adset/update")
+def adset_update(req: dict):
+    return {"updated": sorted(k for k in ("countries", "daily_budget_cents") if req.get(k) is not None)}
+
+
+@app.post("/v1/audiences")
+def audiences(req: dict):
+    out = [{"id": f"{PLATFORM}-aud-{uuid.uuid4().hex[:8]}", "kind": "vieron el video"}]
+    if (req.get("account") or {}).get("config", {}).get("page_id"):
+        out.append({"id": f"{PLATFORM}-aud-{uuid.uuid4().hex[:8]}", "kind": "interactuaron con la página"})
+    return {"audiences": out, "warnings": ["sandbox: públicos simulados"]}

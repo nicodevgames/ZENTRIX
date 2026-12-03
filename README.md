@@ -70,6 +70,18 @@ Reglas de seguridad:
 
 Lo que protege de verdad es el **aislamiento**: cada empresa con su propio portafolio comercial, página, tarjeta y token.
 
+### Estratega de mercado
+
+En **Clientes → Estrategia**. Cada 6 horas (`STRATEGY_INTERVAL_MIN`) revisa las campañas publicadas en Meta:
+
+- **Mide** el rendimiento por país, edad y ubicación (Reels, Feed, Stories…) y lo muestra con el mejor y el peor de cada uno.
+- **Concentra** el gasto: quita de la campaña los países que ya gastaron lo suficiente sin resultados, o que cuestan más del doble que el mejor. Nunca deja la campaña sin países y cambia como mucho cada 3 días.
+- **Escala** (opcional, con costo objetivo y tope): sube un 20 % el presupuesto si el costo por resultado está dentro del objetivo y lo baja un 20 % si se pasa.
+- **Remarketing**: a los pocos días crea públicos de quienes vieron el 50 % de los videos, interactuaron con la página o el Instagram, o visitaron la web (con píxel), y una campaña aparte para ellos con mensajes de cierre. Se pausa sola si la campaña de origen se pausa.
+- **Investiga la competencia** con Claude y búsqueda web: competidores, ofertas, debilidades, ángulos y mercados recomendados. Las campañas siguientes del cliente usan esa investigación como inspiración, sin copiar a nadie.
+
+Todas las decisiones quedan registradas en la pestaña y en cada campaña.
+
 ### Biblioteca de video
 
 En **Clientes → Biblioteca de video** se suben los videos propios del cliente (MP4, MOV, M4V, WEBM o MKV; hasta 4 GB cada uno). La plataforma:

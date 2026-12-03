@@ -217,6 +217,8 @@ type Insights struct {
 	Winners []AngleStat `json:"winners"`
 	Losers  []AngleStat `json:"losers"`
 	Tested  []string    `json:"tested"`
+	// Research: resumen de la última investigación de mercado y competencia.
+	Research string `json:"research,omitempty"`
 }
 
 type VideoFile struct {
@@ -262,6 +264,7 @@ type PublishRequest struct {
 	Account     AccountRef        `json:"account"`
 	Campaign    PublishCampaign   `json:"campaign"`
 	Creatives   []PublishCreative `json:"creatives"`
+	Audience    *CampaignAudience `json:"audience,omitempty"`
 }
 
 type PublishedAd struct {

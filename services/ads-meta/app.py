@@ -9,6 +9,7 @@ Todo se crea en PAUSA salvo que la campaña pida `activate=true`.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -121,11 +122,17 @@ class PublishCampaign(BaseModel):
     goal: str = "clicks"
 
 
+class Audience(BaseModel):
+    custom_audiences: list[str] = []           # públicos personalizados a los que se muestra (remarketing)
+    excluded_custom_audiences: list[str] = []  # públicos que se excluyen
+
+
 class PublishRequest(BaseModel):
     credentials: Credentials
     account: Account
     campaign: PublishCampaign
     creatives: list[PublishCreative]
+    audience: Audience | None = None
 
 
 class AdRef(BaseModel):
@@ -230,6 +237,13 @@ def publish(req: PublishRequest):
             "age_min": req.campaign.age_min,
             "age_max": 65,
         }
+        aud = req.audience
+        if aud and aud.custom_audiences:
+            # Remarketing: solo a quien ya interactuó; sin ampliación automática del público.
+            targeting["custom_audiences"] = [{"id": i} for i in aud.custom_audiences]
+            targeting["targeting_automation"] = {"advantage_audience": 0}
+        if aud and aud.excluded_custom_audiences:
+            targeting["excluded_custom_audiences"] = [{"id": i} for i in aud.excluded_custom_audiences]
         adset = account.create_ad_set(params={
             "name": f"{req.campaign.name} · {'/'.join(req.campaign.countries)} · {req.campaign.age_min}+",
             "campaign_id": campaign["id"],
@@ -387,3 +401,138 @@ def account_status(req: PixelsRequest):
     detail = {"active": "", "disabled": reason or "deshabilitada por Meta", "payment": "hay un saldo sin pagar o un problema con el método de pago",
               "review": "Meta está revisando la cuenta", "closed": "cuenta cerrada"}.get(status, f"estado {st}")
     return {"status": status, "detail": detail, "name": acc.get("name", "")}
+
+
+# ---------- estratega: desglose de mercado, ajustes del conjunto y públicos ----------
+
+# dimensión de ZENTRIX → breakdowns de la Marketing API
+BREAKDOWNS = {
+    "country": ["country"],
+    "age": ["age"],
+    "placement": ["publisher_platform", "platform_position"],
+}
+
+
+class BreakdownRequest(BaseModel):
+    credentials: Credentials
+    account: Account
+    adset_ids: list[str]
+    date_preset: str = "last_7d"
+
+
+@app.post("/v1/breakdown")
+def breakdown(req: BreakdownRequest):
+    """Rendimiento por país, edad y ubicación (Reels, Feed, Stories…) de los conjuntos de anuncios."""
+    api = _api(req.credentials)
+    conv_types = set(req.account.config.get("conversion_action_types", DEFAULT_CONVERSIONS))
+    agg: dict[tuple[str, str], dict] = {}
+    try:
+        for sid in dict.fromkeys(req.adset_ids):
+            for dim, bds in BREAKDOWNS.items():
+                rows = AdSet(sid, api=api).get_insights(
+                    fields=["impressions", "clicks", "inline_link_clicks", "spend", "actions"],
+                    params={"date_preset": req.date_preset, "breakdowns": bds},
+                )
+                for r in rows:
+                    key = " · ".join(str(r.get(b, "")) for b in bds)
+                    m = agg.setdefault((dim, key), {"dimension": dim, "key": key, "impressions": 0, "clicks": 0,
+                                                    "spend_micros": 0, "conversions": 0.0})
+                    m["impressions"] += int(r.get("impressions", 0))
+                    m["clicks"] += int(r.get("inline_link_clicks", 0) or r.get("clicks", 0))
+                    m["spend_micros"] += int(float(r.get("spend", 0)) * 1_000_000)
+                    for a in r.get("actions", []) or []:
+                        if a.get("action_type") in conv_types:
+                            m["conversions"] += float(a.get("value", 0))
+    except FacebookRequestError as e:
+        raise _fb_error(e)
+    return {"rows": list(agg.values())}
+
+
+class AdSetUpdateRequest(BaseModel):
+    credentials: Credentials
+    account: Account
+    adset_id: str
+    countries: list[str] | None = None        # nueva lista de países (sustituye la anterior)
+    daily_budget_cents: int | None = None
+
+
+@app.post("/v1/adset/update")
+def adset_update(req: AdSetUpdateRequest):
+    """Ajusta países y/o presupuesto diario de un conjunto de anuncios ya publicado."""
+    api = _api(req.credentials)
+    params: dict = {}
+    try:
+        adset = AdSet(req.adset_id, api=api)
+        if req.countries is not None:
+            if not req.countries:
+                raise HTTPException(400, "no se puede dejar un conjunto sin países")
+            current = adset.api_get(fields=["targeting"]).get("targeting") or {}
+            targeting = dict(current.export_all_data() if hasattr(current, "export_all_data") else current)
+            targeting["geo_locations"] = _geo(req.countries, req.account.config)
+            params["targeting"] = targeting
+        if req.daily_budget_cents is not None:
+            if req.daily_budget_cents < 100:
+                raise HTTPException(400, "presupuesto diario demasiado bajo")
+            params["daily_budget"] = req.daily_budget_cents
+        if params:
+            adset.api_update(params=params)
+    except FacebookRequestError as e:
+        raise _fb_error(e)
+    return {"updated": sorted(params)}
+
+
+class AudiencesRequest(BaseModel):
+    credentials: Credentials
+    account: Account
+    name: str
+    video_ids: list[str] = []
+    retention_days: int = 30
+
+
+def _rule(source_id: str, source_type: str, field: str, op: str, value: str, retention_s: int) -> str:
+    return json.dumps({"inclusions": {"operator": "or", "rules": [{
+        "event_sources": [{"id": source_id, "type": source_type}],
+        "retention_seconds": retention_s,
+        "filter": {"operator": "and", "filters": [{"field": field, "operator": op, "value": value}]},
+    }]}})
+
+
+@app.post("/v1/audiences")
+def audiences(req: AudiencesRequest):
+    """Crea los públicos de remarketing: quienes vieron el 50 % de los videos, quienes interactuaron
+    con la página o el Instagram, y quienes visitaron la web (si hay píxel). Cada público es
+    independiente: si uno falla (por ejemplo, términos de públicos sin aceptar) los demás siguen."""
+    api = _api(req.credentials)
+    cfg = req.account.config
+    account = AdAccount(_act(req.account.external_id), api=api)
+    ret = max(1, min(req.retention_days, 365)) * 86400
+    created, warnings = [], []
+
+    def make(label: str, params: dict, fallback: dict | None = None):
+        for p in [params] + ([fallback] if fallback else []):
+            try:
+                a = account.create_custom_audience(params={"name": f"{req.name} · {label}", **p})
+                created.append({"id": a["id"], "kind": label})
+                return
+            except FacebookRequestError as e:
+                err = e.api_error_message() or str(e)
+        warnings.append(f"{label}: {err}")
+
+    vids = [v for v in dict.fromkeys(req.video_ids) if v][:50]
+    if vids:
+        rule = {"inclusions": {"operator": "or", "rules": [{
+            "event_sources": [{"id": v, "type": "video"} for v in vids], "retention_seconds": ret,
+            "filter": {"operator": "and", "filters": [{"field": "event", "operator": "eq", "value": "video_view_50_percent"}]},
+        }]}}
+        legacy = [{"event_name": "video_view_50_percent", "object_id": v} for v in vids]
+        make("vieron el video", {"subtype": "ENGAGEMENT", "rule": json.dumps(rule)},
+             {"subtype": "ENGAGEMENT", "rule": json.dumps(legacy), "retention_days": ret // 86400})
+    if cfg.get("page_id"):
+        make("interactuaron con la página", {"subtype": "ENGAGEMENT", "rule": _rule(str(cfg["page_id"]), "page", "event", "eq", "page_engaged", ret)})
+    if cfg.get("instagram_user_id"):
+        make("interactuaron en Instagram", {"subtype": "ENGAGEMENT", "rule": _rule(str(cfg["instagram_user_id"]), "ig_business", "event", "eq", "ig_business_profile_all", ret)})
+    if cfg.get("pixel_id"):
+        make("visitaron la web", {"subtype": "WEBSITE", "rule": _rule(str(cfg["pixel_id"]), "pixel", "url", "i_contains", "", ret)})
+    if not created and not warnings:
+        warnings.append("no hay videos publicados, página, Instagram ni píxel con los que crear públicos")
+    return {"audiences": created, "warnings": warnings}

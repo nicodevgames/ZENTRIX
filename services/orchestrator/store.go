@@ -134,6 +134,9 @@ type Campaign struct {
 	CreativeMode      string            `json:"creative_mode"` // ai | mix | own
 	OwnAssets         []string          `json:"own_assets"`
 	AdAccountIDs      map[string]string `json:"ad_account_ids"` // plataforma -> cuenta elegida ("" = la principal)
+	Audience          CampaignAudience  `json:"audience"`       // remarketing: públicos personalizados de Meta
+	ParentID          *string           `json:"parent_id"`      // campaña de origen (remarketing)
+	Source            string            `json:"source"`         // manual | autopilot | remarketing
 	Error             string            `json:"error"`
 	CreatedAt         time.Time         `json:"created_at"`
 	UpdatedAt         time.Time         `json:"updated_at"`
@@ -319,12 +322,12 @@ func (s *Store) AccountAlerts(ctx context.Context) ([]AccountAlert, error) {
 // ---------- campañas ----------
 
 const campaignCols = `id, tenant_id, name, brief, countries, platforms, language, landing_url, daily_budget_cents, currency,
-	variants, age_min, auto_publish, activate_on_publish, status, error, created_at, updated_at, goal, creative_mode, own_assets, ad_account_ids`
+	variants, age_min, auto_publish, activate_on_publish, status, error, created_at, updated_at, goal, creative_mode, own_assets, ad_account_ids, audience, parent_id, source`
 
 func scanCampaign(r pgx.Row) (*Campaign, error) {
 	c := &Campaign{}
 	err := r.Scan(&c.ID, &c.TenantID, &c.Name, &c.Brief, &c.Countries, &c.Platforms, &c.Language, &c.LandingURL,
-		&c.DailyBudgetCents, &c.Currency, &c.Variants, &c.AgeMin, &c.AutoPublish, &c.ActivateOnPublish, &c.Status, &c.Error, &c.CreatedAt, &c.UpdatedAt, &c.Goal, &c.CreativeMode, &c.OwnAssets, &c.AdAccountIDs)
+		&c.DailyBudgetCents, &c.Currency, &c.Variants, &c.AgeMin, &c.AutoPublish, &c.ActivateOnPublish, &c.Status, &c.Error, &c.CreatedAt, &c.UpdatedAt, &c.Goal, &c.CreativeMode, &c.OwnAssets, &c.AdAccountIDs, &c.Audience, &c.ParentID, &c.Source)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -334,11 +337,11 @@ func scanCampaign(r pgx.Row) (*Campaign, error) {
 func (s *Store) CreateCampaign(ctx context.Context, c *Campaign) error {
 	return s.db.QueryRow(ctx, `
 		INSERT INTO campaigns(tenant_id, name, brief, countries, platforms, language, landing_url, daily_budget_cents, currency,
-			variants, age_min, auto_publish, activate_on_publish, goal, creative_mode, own_assets, ad_account_ids)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+			variants, age_min, auto_publish, activate_on_publish, goal, creative_mode, own_assets, ad_account_ids, audience, parent_id, source)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
 		RETURNING id, status, created_at, updated_at`,
 		c.TenantID, c.Name, c.Brief, c.Countries, c.Platforms, c.Language, c.LandingURL, c.DailyBudgetCents, c.Currency,
-		c.Variants, c.AgeMin, c.AutoPublish, c.ActivateOnPublish, goalOr(c.Goal), modeOr(c.CreativeMode), nonNil(c.OwnAssets), nonNilMap(c.AdAccountIDs)).Scan(&c.ID, &c.Status, &c.CreatedAt, &c.UpdatedAt)
+		c.Variants, c.AgeMin, c.AutoPublish, c.ActivateOnPublish, goalOr(c.Goal), modeOr(c.CreativeMode), nonNil(c.OwnAssets), nonNilMap(c.AdAccountIDs), c.Audience, c.ParentID, sourceOr(c.Source)).Scan(&c.ID, &c.Status, &c.CreatedAt, &c.UpdatedAt)
 }
 
 func (s *Store) GetCampaign(ctx context.Context, id string) (*Campaign, error) {
@@ -580,7 +583,7 @@ func (s *Store) ListAllCampaigns(ctx context.Context, tenantID string) ([]Campai
 		var tn string
 		if err := rows.Scan(&c.ID, &c.TenantID, &c.Name, &c.Brief, &c.Countries, &c.Platforms, &c.Language, &c.LandingURL,
 			&c.DailyBudgetCents, &c.Currency, &c.Variants, &c.AgeMin, &c.AutoPublish, &c.ActivateOnPublish, &c.Status, &c.Error,
-			&c.CreatedAt, &c.UpdatedAt, &c.Goal, &c.CreativeMode, &c.OwnAssets, &c.AdAccountIDs, &tn); err != nil {
+			&c.CreatedAt, &c.UpdatedAt, &c.Goal, &c.CreativeMode, &c.OwnAssets, &c.AdAccountIDs, &c.Audience, &c.ParentID, &c.Source, &tn); err != nil {
 			return nil, err
 		}
 		out = append(out, CampaignRow{c, tn})
@@ -954,4 +957,17 @@ func nonNilMap(m map[string]string) map[string]string {
 		return map[string]string{}
 	}
 	return m
+}
+
+// CampaignAudience: públicos de Meta a los que se dirige (o que excluye) una campaña.
+type CampaignAudience struct {
+	CustomAudiences   []string `json:"custom_audiences,omitempty"`
+	ExcludedAudiences []string `json:"excluded_custom_audiences,omitempty"`
+}
+
+func sourceOr(s string) string {
+	if s == "" {
+		return "manual"
+	}
+	return s
 }

@@ -97,8 +97,11 @@ def _insights_text(ins: dict | None) -> str:
     for l in ins.get("losers") or []:
         lines.append(f"- PERDEDOR · ángulo «{l['angle']}» · CTR {_pct(l.get('ctr', 0))} · {l.get('conversions', 0):.0f} conversiones")
     tested = ins.get("tested") or []
+    research = (ins.get("research") or "").strip()
+    research_txt = ("\n\nInvestigación de mercado y competencia (úsala como inspiración: toma las ideas que funcionan en el "
+                    "sector y hazlas MEJOR y propias; nunca copies textos, marcas ni eslóganes de otras empresas):\n" + research) if research else ""
     if not lines and not tested:
-        return ""
+        return research_txt
     out = "\n\nAprendizajes reales de las campañas anteriores de esta marca:\n" + ("\n".join(lines) if lines else "- Aún sin ganadores claros.")
     if tested:
         out += "\nÁngulos ya probados: " + ", ".join(f"«{t}»" for t in tested[:30])
@@ -106,7 +109,7 @@ def _insights_text(ins: dict | None) -> str:
             "(mismo ángulo, nuevo gancho, nuevo titular, nueva primera escena). No repitas los perdedores. "
             "El resto, ángulos nuevos que todavía no se hayan probado. Indica en `angle` el nombre del ángulo; "
             "para una evolución usa exactamente el mismo nombre del ganador.")
-    return out
+    return out + research_txt
 
 
 class Violation(BaseModel):
@@ -453,3 +456,151 @@ def describe_clips(req: DescribeRequest):
         out += resp.parsed_output.clips
         summaries.append(resp.parsed_output.summary)
     return ClipDescSet(summary=summaries[0] if summaries else req.filename, clips=out)
+
+
+# ---------- investigación de mercado y competencia (búsqueda web) ----------
+
+
+class Competitor(BaseModel):
+    name: str
+    url: str = Field(description="Web principal, o cadena vacía si no se encontró")
+    positioning: str = Field(description="Cómo se presenta y a quién le habla, en una frase")
+    offers: list[str] = Field(description="Ofertas, precios o ganchos comerciales que usa")
+    angles: list[str] = Field(description="Ángulos de comunicación que usa en su web y anuncios")
+    weaknesses: list[str] = Field(description="Huecos o debilidades que la marca puede aprovechar")
+
+
+class AngleIdea(BaseModel):
+    angle: str = Field(description="Nombre corto del ángulo")
+    why: str = Field(description="Por qué debería funcionar con este público, apoyado en lo investigado")
+    hook: str = Field(description="Gancho para los primeros 2 segundos del video")
+    headline: str = Field(description="Titular de ejemplo (máx. 40 caracteres), original de la marca")
+
+
+class MarketIdea(BaseModel):
+    country: str = Field(description="Código ISO-2 del país")
+    priority: str = Field(description="alta | media | baja")
+    reason: str
+
+
+class Research(BaseModel):
+    summary: str = Field(description="Resumen ejecutivo en 3 a 5 frases")
+    audience: list[str] = Field(description="Perfiles de cliente ideal: quién compra, qué cargo, qué le duele")
+    competitors: list[Competitor]
+    angles: list[AngleIdea] = Field(description="De 5 a 8 ángulos recomendados para los próximos anuncios")
+    markets: list[MarketIdea] = Field(description="Países recomendados, ordenados por prioridad")
+    avoid: list[str] = Field(description="Qué evitar: mensajes saturados en el sector o riesgosos para las políticas de anuncios")
+    sources: list[str] = Field(description="URLs consultadas más útiles")
+
+
+class ResearchRequest(BaseModel):
+    anthropic_api_key: str = ""
+    kind: str = "b2b"
+    brand: dict = {}
+    brief: str = ""
+    landing_url: str = ""
+    competitors: list[str] = []
+    countries: list[str] = []
+    language: str = "es"
+
+
+RESEARCH_SYSTEM = """Eres estratega de marketing de performance para empresas de tecnología del sector iGaming y casino.
+Investigas en la web el mercado y la competencia de una marca y propones cómo anunciarla mejor en Meta y Google.
+Usa la búsqueda web: visita la web de la marca, busca competidores directos (plataformas, proveedores, white label,
+casino-as-a-service, CRM, etc. según lo que venda la marca), su posicionamiento, ofertas y precios publicados, y lo que
+anuncian. Busca también datos de los mercados (regulación del juego online, tamaño, operadores nuevos).
+Sé concreto y basado en lo que encuentres; si algo no lo encontraste, dilo. Las ideas deben ser originales de la marca:
+inspirarse en lo que funciona en el sector está bien, copiar textos o creatividades de otros no."""
+
+
+def _research_prompt(req: ResearchRequest) -> str:
+    target = "empresas del sector (B2B): operadores, emprendedores y afiliados" if req.kind == "b2b" else "jugadores adultos (B2C)"
+    comps = "\n".join(f"- {c}" for c in req.competitors) or "- (no indicados: encuéntralos tú)"
+    return f"""Investiga el mercado y la competencia de esta marca.
+
+Marca: {json.dumps(req.brand, ensure_ascii=False)}
+Web: {req.landing_url or '(sin web)'}
+Qué vende y a quién: {req.brief or '(ver la web)'}
+Público: {target}
+Países donde anuncia o quiere anunciar: {', '.join(req.countries) or 'Latinoamérica'}
+Competidores que el cliente conoce:
+{comps}
+
+Entrega un informe en {req.language} con: resumen, perfiles de cliente ideal, competidores (posicionamiento, ofertas,
+ángulos, debilidades), 5 a 8 ángulos recomendados para anuncios de video (con gancho y titular originales),
+países recomendados con su prioridad y por qué, qué evitar, y las fuentes más útiles."""
+
+
+def _research_text(client: anthropic.Anthropic, req: ResearchRequest) -> tuple[str, list[str]]:
+    """Fase 1: investigación libre con búsqueda y lectura de páginas (el servidor ejecuta las herramientas)."""
+    messages: list = [{"role": "user", "content": _research_prompt(req)}]
+    texts: list[str] = []
+    urls: list[str] = []
+    for _ in range(6):  # continuaciones de pause_turn
+        resp = client.beta.messages.create(
+            model=MODEL,
+            max_tokens=16000,
+            system=RESEARCH_SYSTEM,
+            thinking={"type": "adaptive"},
+            output_config={"effort": "high"},
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            tools=[
+                {"type": "web_search_20260209", "name": "web_search", "max_uses": 15},
+                {"type": "web_fetch_20260209", "name": "web_fetch", "max_uses": 10},
+            ],
+            messages=messages,
+        )
+        if resp.stop_reason == "refusal":
+            raise HTTPException(422, "el modelo rechazó la investigación; revisa el brief")
+        for block in resp.content:
+            if block.type == "text":
+                texts.append(block.text)
+            elif block.type == "web_search_tool_result" and isinstance(block.content, list):
+                urls.extend(r.url for r in block.content if getattr(r, "url", None))
+        if resp.stop_reason != "pause_turn":
+            break
+        messages = messages[:1] + [{"role": "assistant", "content": resp.content}]
+    log.info("investigación: %d fuentes", len(urls))
+    return "\n".join(texts).strip(), list(dict.fromkeys(urls))
+
+
+def _research_structured(client: anthropic.Anthropic, report: str, urls: list[str], req: ResearchRequest) -> Research:
+    """Fase 2: convierte el informe en datos estructurados para el panel y para los guiones."""
+    resp = client.beta.messages.parse(
+        model=MODEL,
+        max_tokens=16000,
+        thinking={"type": "adaptive"},
+        output_config={"effort": "low"},
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+        messages=[{"role": "user", "content": f"Convierte este informe de investigación en la estructura pedida, en {req.language}. "
+                   f"No inventes datos que no estén en el informe.\n\nFuentes consultadas:\n" + "\n".join(urls[:40]) +
+                   f"\n\nInforme:\n{report}"}],
+        output_format=Research,
+    )
+    if resp.stop_reason == "refusal" or resp.parsed_output is None:
+        raise HTTPException(502, f"no se pudo estructurar la investigación (stop_reason={resp.stop_reason})")
+    return resp.parsed_output
+
+
+@app.post("/v1/research", response_model=Research)
+def research(req: ResearchRequest):
+    key = _key(req.anthropic_api_key)
+    if not key:
+        raise HTTPException(400, "la investigación necesita la clave de Claude (Ajustes)")
+    client = anthropic.Anthropic(api_key=key, timeout=900)
+    try:
+        report, urls = _research_text(client, req)
+        if not report:
+            raise HTTPException(502, "la investigación no devolvió resultados; reintenta")
+        return _research_structured(client, report, urls, req)
+    except anthropic.AuthenticationError:
+        raise HTTPException(502, "Claude: la clave de API es inválida o fue revocada (cámbiala en Ajustes)")
+    except anthropic.RateLimitError:
+        raise HTTPException(503, "Claude: límite de uso alcanzado, reintenta en unos minutos")
+    except anthropic.APIStatusError as e:
+        log.error("Claude API %s: %s", e.status_code, e.message)
+        raise HTTPException(502, f"Claude API {e.status_code}: {e.message}")
+    except anthropic.APIConnectionError as e:
+        raise HTTPException(502, f"Claude: no se pudo conectar: {e}")
