@@ -15,7 +15,7 @@ from pathlib import Path
 
 import anthropic
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 log = logging.getLogger("creative-ai")
 logging.basicConfig(level=logging.INFO)
@@ -502,6 +502,14 @@ class ResearchRequest(BaseModel):
     competitors: list[str] = []
     countries: list[str] = []
     language: str = "es"
+
+    @field_validator("brand", "competitors", "countries", "brief", "landing_url", "kind", "language", mode="before")
+    @classmethod
+    def _none_to_default(cls, v, info):
+        # El orquestador puede mandar null en campos vacíos: se toma el valor por defecto.
+        if v is None:
+            return cls.model_fields[info.field_name].get_default(call_default_factory=True)
+        return v
 
 
 RESEARCH_SYSTEM = """Eres estratega de marketing de performance para empresas de tecnología del sector iGaming y casino.

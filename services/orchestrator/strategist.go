@@ -544,6 +544,15 @@ func (st *Strategist) StartResearch(ctx context.Context, tenantID string, compet
 			}
 		}
 	}
+	// Go serializa slices/mapas nil como null y el servicio espera listas/objetos.
+	for _, k := range []string{"competitors", "countries"} {
+		if v, ok := in[k].([]string); !ok || v == nil {
+			in[k] = []string{}
+		}
+	}
+	if b, err := json.Marshal(in["brand"]); err != nil || string(b) == "null" {
+		in["brand"] = map[string]any{}
+	}
 	inJSON, _ := json.Marshal(in)
 	row := &ResearchRow{Status: "running", Input: inJSON}
 	if err := st.store.db.QueryRow(ctx, `INSERT INTO research(tenant_id, input) VALUES ($1,$2) RETURNING id, created_at`, tenantID, inJSON).Scan(&row.ID, &row.CreatedAt); err != nil {
