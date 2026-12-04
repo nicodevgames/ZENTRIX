@@ -53,7 +53,7 @@ var (
 	metaDialog   = envDefault("META_DIALOG_URL", "https://www.facebook.com/v23.0/dialog/oauth")
 	googleAuth   = envDefault("GOOGLE_AUTH_URL", "https://accounts.google.com/o/oauth2/v2/auth")
 	googleToken  = envDefault("GOOGLE_TOKEN_URL", "https://oauth2.googleapis.com/token")
-	metaScopes   = "ads_management,ads_read,business_management,pages_show_list,pages_read_engagement,instagram_basic"
+	metaScopes   = "ads_management,ads_read,business_management,pages_show_list,pages_read_engagement,pages_manage_posts,instagram_basic,instagram_content_publish"
 	googleScopes = "https://www.googleapis.com/auth/adwords https://www.googleapis.com/auth/youtube.upload"
 	oauthHTTP    = &http.Client{Timeout: 30 * time.Second}
 )

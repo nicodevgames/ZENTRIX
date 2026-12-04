@@ -12,7 +12,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from pathlib import Path
+
+import requests
 
 from facebook_business.adobjects.ad import Ad
 from facebook_business.adobjects.adaccount import AdAccount
@@ -556,3 +559,131 @@ def audiences(req: AudiencesRequest):
     if not created and not warnings:
         warnings.append("no hay videos publicados, página, Instagram ni píxel con los que crear públicos")
     return {"audiences": created, "warnings": warnings}
+
+
+# ---------- publicación orgánica (Reels de Instagram y Facebook) ----------
+#
+# No son anuncios: se publican directamente en la cuenta de Instagram y en la página de Facebook
+# del cliente. El token necesita los permisos instagram_content_publish (Instagram) y
+# pages_manage_posts + pages_read_engagement (Facebook).
+
+GRAPH_VERSION = API_VERSION or os.getenv("META_GRAPH_VERSION", "v23.0")
+GRAPH = f"https://graph.facebook.com/{GRAPH_VERSION}"
+RUPLOAD = "https://rupload.facebook.com"
+
+
+class ReelRequest(BaseModel):
+    credentials: Credentials
+    account: Account
+    path: str
+    caption: str = ""
+    title: str = ""
+
+
+def _graph(method: str, url: str, token: str, **kw) -> dict:
+    """Llamada a la Graph API con errores legibles (sin repetir el token)."""
+    params = dict(kw.pop("params", {}) or {})
+    if not url.startswith(RUPLOAD):
+        params["access_token"] = token
+    try:
+        r = requests.request(method, url, params=params, timeout=kw.pop("timeout", 60), **kw)
+    except requests.RequestException as e:
+        raise HTTPException(502, f"no se pudo conectar con Meta: {type(e).__name__}")
+    try:
+        body = r.json()
+    except ValueError:
+        body = {}
+    if r.status_code >= 400 or (isinstance(body, dict) and "error" in body):
+        err = body.get("error", {}) if isinstance(body, dict) else {}
+        if isinstance(err, dict):
+            msg = " — ".join(x for x in (err.get("message"), err.get("error_user_title"), err.get("error_user_msg")) if x)
+            code = err.get("code")
+            if code in (10, 200) or "permission" in (msg or "").lower():
+                msg += ". Vuelve a conectar la cuenta de Meta (Clientes → Cuentas → Conectar con Facebook) aceptando los permisos de publicar."
+        else:
+            msg = str(err)
+        log.error("Graph %s %s: %s", method, url.split("?")[0].replace(token, "***"), msg)
+        raise HTTPException(502, f"Meta: {(msg or r.text)[:500]}")
+    return body if isinstance(body, dict) else {}
+
+
+def _upload_binary(url: str, token: str, path: str) -> None:
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        _graph("POST", url, token, headers={"Authorization": f"OAuth {token}", "offset": "0", "file_size": str(size)},
+               data=f, timeout=1800)
+
+
+@app.post("/v1/instagram/reel")
+def instagram_reel(req: ReelRequest):
+    """Publica un Reel en la cuenta de Instagram del cliente (subida reanudable, sin URL pública)."""
+    ig = str(req.account.config.get("instagram_user_id") or "").strip()
+    if not ig:
+        raise HTTPException(400, "la cuenta de Meta no tiene Instagram vinculado: vincula el Instagram profesional a la página y vuelve a conectar")
+    tok = req.credentials.access_token
+    path = _media(req.path)
+    cont = _graph("POST", f"{GRAPH}/{ig}/media", tok, params={
+        "media_type": "REELS", "upload_type": "resumable", "caption": req.caption[:2200], "share_to_feed": "true"})
+    cid = cont.get("id")
+    uri = cont.get("uri") or f"{RUPLOAD}/ig-api-upload/{GRAPH_VERSION}/{cid}"
+    if not cid:
+        raise HTTPException(502, "Meta no devolvió el contenedor del Reel")
+    _upload_binary(uri, tok, path)
+    # Instagram procesa el video antes de poder publicarlo.
+    deadline = time.time() + 20 * 60
+    while True:
+        st = _graph("GET", f"{GRAPH}/{cid}", tok, params={"fields": "status_code,status"})
+        code = st.get("status_code")
+        if code == "FINISHED":
+            break
+        if code in ("ERROR", "EXPIRED"):
+            raise HTTPException(502, f"Instagram rechazó el video: {st.get('status') or code}")
+        if time.time() > deadline:
+            raise HTTPException(504, "Instagram tardó demasiado en procesar el video")
+        time.sleep(10)
+    media = _graph("POST", f"{GRAPH}/{ig}/media_publish", tok, params={"creation_id": cid})
+    mid = media.get("id", "")
+    link = ""
+    try:
+        link = _graph("GET", f"{GRAPH}/{mid}", tok, params={"fields": "permalink"}).get("permalink", "")
+    except HTTPException:
+        pass
+    return {"id": mid, "url": link or "https://www.instagram.com/"}
+
+
+def _page_token(page_id: str, tok: str) -> str:
+    """Token de la página (necesario para publicar en ella). Si el token ya es de página, se usa tal cual."""
+    try:
+        return _graph("GET", f"{GRAPH}/{page_id}", tok, params={"fields": "access_token"}).get("access_token") or tok
+    except HTTPException:
+        return tok
+
+
+@app.post("/v1/facebook/reel")
+def facebook_reel(req: ReelRequest):
+    """Publica un Reel en la página de Facebook del cliente."""
+    page = str(req.account.config.get("page_id") or "").strip()
+    if not page:
+        raise HTTPException(400, "la cuenta de Meta no tiene página de Facebook (config.page_id)")
+    path = _media(req.path)
+    tok = _page_token(page, req.credentials.access_token)
+    start = _graph("POST", f"{GRAPH}/{page}/video_reels", tok, params={"upload_phase": "start"})
+    vid = start.get("video_id")
+    if not vid:
+        raise HTTPException(502, "Meta no devolvió el id del video")
+    _upload_binary(start.get("upload_url") or f"{RUPLOAD}/video-upload/{GRAPH_VERSION}/{vid}", tok, path)
+    params = {"upload_phase": "finish", "video_id": vid, "video_state": "PUBLISHED", "description": req.caption[:5000]}
+    if req.title:
+        params["title"] = req.title[:255]
+    _graph("POST", f"{GRAPH}/{page}/video_reels", tok, params=params)
+    # Espera a que termine de procesarse para detectar rechazos (copyright, formato…).
+    deadline = time.time() + 15 * 60
+    while time.time() < deadline:
+        st = _graph("GET", f"{GRAPH}/{vid}", tok, params={"fields": "status"}).get("status", {}) or {}
+        if st.get("video_status") == "error" or (st.get("processing_phase") or {}).get("status") == "error":
+            err = (st.get("processing_phase") or {}).get("error") or {}
+            raise HTTPException(502, f"Facebook rechazó el video: {err.get('message') or 'error de procesamiento'}")
+        if (st.get("publishing_phase") or {}).get("status") == "complete" or st.get("video_status") == "published":
+            break
+        time.sleep(10)
+    return {"id": vid, "url": f"https://www.facebook.com/reel/{vid}"}

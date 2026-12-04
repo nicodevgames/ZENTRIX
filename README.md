@@ -95,6 +95,20 @@ Cada clip se puede activar o desactivar. Al crear una campaña se elige cómo se
 
 Con "Revisar antes de publicar", cada variante se puede excluir antes de aprobar.
 
+### Redes sociales (publicación orgánica)
+
+En **Redes sociales**, por cliente: ZENTRIX publica solo los videos 9:16 aprobados, hasta 2 al día en los horarios elegidos, con texto, enlace con UTM y hashtags. Cuando se acaban, crea una tanda nueva.
+
+| Red | Estado | Qué necesita |
+|---|---|---|
+| YouTube Shorts | ✅ | Cuenta de Google conectada (scope `youtube.upload`) |
+| Instagram Reels | ✅ | Cuenta de Meta con `instagram_user_id` (Instagram profesional vinculado a la página) y permiso `instagram_content_publish` |
+| Facebook Reels | ✅ | Cuenta de Meta con `page_id` y permisos `pages_manage_posts` + `pages_read_engagement` |
+| TikTok | ⏳ | Que TikTok apruebe la app (Content Posting API) |
+| LinkedIn | ⏳ | Que LinkedIn apruebe el acceso a páginas de empresa |
+
+Si la cuenta de Meta se conectó antes de esta versión, hay que **volver a conectarla** con «Conectar con Facebook» para aceptar los permisos de publicar. Para usarla con cuentas que no son administradoras o probadoras de la app de Meta, esos permisos deben pasar la revisión de apps de Meta (Advanced Access).
+
 ### Abrirlo desde el navegador con HTTPS
 
 Con los puertos 80 y 443 libres en el servidor, pon en `.env` `DOMAIN=<tu dominio>`. Sin dominio propio sirve `<ip-con-guiones>.sslip.io`, por ejemplo `162-243-162-154.sslip.io`. Después:

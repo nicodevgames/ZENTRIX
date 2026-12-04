@@ -1163,7 +1163,7 @@ async function viewSocialClient(id, quiet) {
   setPage({
     title: `Redes sociales · ${t.name}`, crumbs: [["#/redes", "Redes sociales"]],
     actions: html`<button class="btn hide-m" data-act="social-generate" data-id="${id}" data-busy=" Creando…">${ic("spark")} Crear videos nuevos</button>
-      <button class="btn primary" data-act="social-publish" data-id="${id}" data-busy=" Publicando…" ${d.queue.length && d.today < d.max_per_day ? "" : "disabled"}>${ic("send")} Publicar uno ahora</button>`,
+      <button class="btn primary" data-act="social-publish" data-id="${id}" data-nets="${readyNets.filter((n) => n.connected).map((n) => n.id).join(",")}" data-busy=" Publicando…" ${d.queue.length && d.today < d.max_per_day && readyNets.some((n) => n.connected) ? "" : "disabled"}>${ic("send")} Publicar uno ahora</button>`,
   });
   setContent(html`
   <form data-form="social" data-id="${id}" class="stack" style="gap:18px">
@@ -1682,10 +1682,21 @@ function chipsAdd(box, v) {
 }
 
 // ───────────────────────── acciones ─────────────────────────
+const NET_NAME = { youtube: "YouTube", instagram: "Instagram", facebook: "Facebook", tiktok: "TikTok", linkedin: "LinkedIn" };
 const ACT = {
   "logout": () => logout(),
   "reload": () => route(),
-  "social-publish": (el) => busy(el, async () => { await api("POST", `/v1/tenants/${el.dataset.id}/social/publish`, { network: "youtube" }); toast("Publicando en YouTube: tarda unos minutos"); route(); }),
+  "social-publish": (el) => busy(el, async () => {
+    const nets = (el.dataset.nets || "youtube").split(",").filter(Boolean);
+    const ok = [], errs = [];
+    for (const n of nets) {
+      try { await api("POST", `/v1/tenants/${el.dataset.id}/social/publish`, { network: n }); ok.push(NET_NAME[n] || n); }
+      catch (e) { errs.push(`${NET_NAME[n] || n}: ${e.message}`); }
+    }
+    if (!ok.length) throw new Error(errs.join(" · "));
+    toast(`Publicando en ${ok.join(", ")}: tarda unos minutos${errs.length ? ` (no se pudo en ${errs.join(" · ")})` : ""}`);
+    route();
+  }),
   "social-generate": (el) => busy(el, async () => { await api("POST", `/v1/tenants/${el.dataset.id}/social/generate`); toast("Creando 4 videos nuevos para redes: tarda unos 15 a 25 minutos"); route(); }),
   "social-skip": (el) => busy(el, async () => { await api("POST", `/v1/tenants/${el.dataset.id}/social/skip/${el.dataset.crid}`, { skip: true }); toast("Ese video no se publicará en redes"); const y = window.scrollY; await route(); window.scrollTo(0, y); }),
   "close": () => closeOverlay(),

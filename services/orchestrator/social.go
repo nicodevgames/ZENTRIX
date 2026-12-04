@@ -26,7 +26,7 @@ const SocialMaxPerDay = 2
 
 // Redes conocidas, en el orden en que se muestran. socialReady marca las que ya publican.
 var SocialNetworks = []string{"youtube", "instagram", "facebook", "tiktok", "linkedin"}
-var socialReady = map[string]bool{"youtube": true}
+var socialReady = map[string]bool{"youtube": true, "instagram": true, "facebook": true}
 
 type SocialConfig struct {
 	Enabled      bool     `json:"enabled"`
@@ -282,6 +282,28 @@ func (s *Social) upload(ctx context.Context, tenantID, network string, it social
 		}
 		err = s.svc.post(ctx, s.svc.Ads["google"]+"/v1/youtube/post", 35*time.Minute, map[string]any{
 			"credentials": json.RawMessage(creds), "path": it.Video, "title": title, "description": caption, "tags": tags, "privacy": "public",
+		}, &out)
+		return out.ID, out.URL, err
+	case "instagram", "facebook":
+		accts, err := s.store.AdAccounts(ctx, tenantID)
+		if err != nil {
+			return "", "", err
+		}
+		acct, err := pickAccount(accts, "meta", nil)
+		if err != nil {
+			return "", "", errors.New("conecta la cuenta de Meta (página de Facebook e Instagram) en Clientes → Cuentas")
+		}
+		creds, err := s.sealer.Open(acct.CredentialsEnc)
+		if err != nil {
+			return "", "", errors.New("no se pudieron descifrar las credenciales de Meta")
+		}
+		var out struct {
+			ID  string `json:"id"`
+			URL string `json:"url"`
+		}
+		err = s.svc.post(ctx, s.svc.Ads["meta"]+"/v1/"+network+"/reel", 35*time.Minute, map[string]any{
+			"credentials": json.RawMessage(creds), "account": map[string]any{"external_id": acct.ExternalID, "config": json.RawMessage(acct.Config)},
+			"path": it.Video, "caption": caption, "title": title,
 		}, &out)
 		return out.ID, out.URL, err
 	}
@@ -546,7 +568,27 @@ func (a *API) getSocial(w http.ResponseWriter, r *http.Request) {
 				st["connected"], st["note"] = false, "Conecta la cuenta de Google del canal en Clientes → Cuentas"
 			}
 		case "instagram", "facebook":
-			st["note"] = "Se activa cuando conectemos la nueva cuenta de Meta"
+			acct, err := pickAccount(accts, "meta", nil)
+			if err != nil {
+				st["connected"], st["note"] = false, "Conecta la cuenta de Meta (página e Instagram) en Clientes → Cuentas"
+				break
+			}
+			var mc map[string]any
+			json.Unmarshal(acct.Config, &mc)
+			key := "page_id"
+			if n == "instagram" {
+				key = "instagram_user_id"
+			}
+			if v, _ := mc[key].(string); v == "" {
+				st["connected"] = false
+				if n == "instagram" {
+					st["note"] = "La cuenta de Meta no tiene Instagram profesional vinculado a la página"
+				} else {
+					st["note"] = "La cuenta de Meta no tiene página de Facebook"
+				}
+				break
+			}
+			st["connected"], st["account"] = true, accountName(acct)
 		case "tiktok":
 			st["note"] = "Pendiente de que TikTok apruebe la app de ZENTRIX"
 		case "linkedin":
