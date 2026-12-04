@@ -374,6 +374,7 @@ def set_status(req: StatusRequest):
 class PixelsRequest(BaseModel):
     credentials: Credentials
     account: Account
+    create_name: str = ""   # si la cuenta no tiene píxel, crear uno con este nombre
 
 
 @app.post("/v1/pixels")
@@ -381,7 +382,11 @@ def pixels(req: PixelsRequest):
     """Píxeles de la cuenta publicitaria (para optimizar por conversiones)."""
     api = _api(req.credentials)
     try:
-        rows = AdAccount(_act(req.account.external_id), api=api).get_ads_pixels(fields=["id", "name", "last_fired_time"])
+        acc = AdAccount(_act(req.account.external_id), api=api)
+        rows = list(acc.get_ads_pixels(fields=["id", "name", "last_fired_time"]))
+        if not rows and req.create_name.strip():
+            created = acc.create_ads_pixel(params={"name": req.create_name.strip()[:100]})
+            rows = [{"id": created["id"], "name": req.create_name.strip()[:100], "last_fired_time": ""}]
         return {"pixels": [{"id": p["id"], "name": p.get("name", ""), "last_fired_time": p.get("last_fired_time", "")} for p in rows]}
     except FacebookRequestError as e:
         raise _fb_error(e)

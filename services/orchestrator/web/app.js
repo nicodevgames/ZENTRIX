@@ -1740,9 +1740,14 @@ const ACT = {
     try { document.execCommand("copy"); done(); } finally { ta.remove(); }
   },
   "pick-pixel": (el) => busy(el, async () => {
-    const r = await GET(`/v1/tenants/${el.dataset.id}/ad-accounts/${el.dataset.aid}/pixels`);
+    let r = await GET(`/v1/tenants/${el.dataset.id}/ad-accounts/${el.dataset.aid}/pixels`);
+    if (!(r.pixels || []).length) {
+      // La cuenta no tiene píxel: ZENTRIX lo crea solo.
+      r = await GET(`/v1/tenants/${el.dataset.id}/ad-accounts/${el.dataset.aid}/pixels?create=1`);
+      if ((r.pixels || []).length) toast(`Píxel creado: ${r.pixels[0].id}. Pásale este ID al encargado de la web.`);
+    }
     const px = r.pixels || [];
-    if (!px.length) return toast("Esta cuenta no tiene píxeles. Créalo en el Administrador de eventos de Meta e instálalo en tu web.", "bad");
+    if (!px.length) return toast("No se pudo crear el píxel. Créalo en el Administrador de eventos de Meta.", "bad");
     openOverlay(html`<form class="modal" data-form="pixel" data-id="${el.dataset.id}" data-aid="${el.dataset.aid}">
       <div class="d-head"><div><h2>Elige el píxel</h2><p>Con él, Meta optimiza los anuncios para conseguir registros, leads o compras reales.</p></div></div>
       <div class="d-body"><div class="opt-list">${px.map((p, i) => html`<label class="opt ${i === 0 ? "on" : ""}"><input type="radio" name="pixel" value="${p.id}|${p.name}" ${i === 0 ? "checked" : ""}><span class="opt-dot"></span><div><b>${p.name || p.id}</b><div class="small muted">ID ${p.id}${p.last_fired_time ? " · última señal " + ago(p.last_fired_time) : " · sin señales todavía"}</div></div></label>`)}</div></div>

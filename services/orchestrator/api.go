@@ -885,8 +885,16 @@ func (a *API) metaPixels(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		url, _ := a.svc.AdsURL(a.store.AdsMode(ctx) == "sandbox", "meta")
+		req := map[string]any{"credentials": json.RawMessage(creds), "account": AccountRef{ExternalID: ac.ExternalID, Config: ac.Config}}
+		if r.URL.Query().Get("create") == "1" {
+			name := "Web"
+			if t, err := a.store.GetTenant(ctx, ac.TenantID); err == nil {
+				name = t.Name + " Web"
+			}
+			req["create_name"] = name
+		}
 		var out json.RawMessage
-		if err := a.svc.post(ctx, url+"/v1/pixels", time.Minute, map[string]any{"credentials": json.RawMessage(creds), "account": AccountRef{ExternalID: ac.ExternalID, Config: ac.Config}}, &out); err != nil {
+		if err := a.svc.post(ctx, url+"/v1/pixels", time.Minute, req, &out); err != nil {
 			writeErr(w, 502, err)
 			return
 		}
